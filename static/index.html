@@ -1,0 +1,116 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Futures Algo Bot</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<script src="https://s3.tradingview.com/tv.js"></script>
+<style>
+:root{--bg:#0b0e17;--card:#131827;--line:#222a40;--txt:#e6e9f2;--mut:#8a93ad;--acc:#7c5cff;--up:#22c55e;--dn:#ef4444;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:radial-gradient(1200px 600px at 80% -10%,#1b1f3a,var(--bg));color:var(--txt);min-height:100vh}
+header{display:flex;align-items:center;gap:20px;padding:14px 24px;border-bottom:1px solid var(--line);backdrop-filter:blur(8px);position:sticky;top:0;z-index:5;background:#0b0e17cc}
+.logo{font-weight:800;letter-spacing:.5px;background:linear-gradient(90deg,#7c5cff,#22d3ee);-webkit-background-clip:text;color:transparent;font-size:20px}
+nav{display:flex;gap:6px}nav button{background:none;border:0;color:var(--mut);padding:8px 14px;border-radius:10px;cursor:pointer;font-weight:600}
+nav button.on{background:var(--card);color:var(--txt);box-shadow:0 0 0 1px var(--line)}
+.sp{flex:1}main{padding:22px 24px;max-width:1400px;margin:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+.card{background:linear-gradient(180deg,#161c2f,var(--card));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 8px 30px #0006}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}.mut{color:var(--mut);font-size:12px}
+.badge{padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700}
+.RANGE{background:#22c55e22;color:var(--up)}.UP{background:#22d3ee22;color:#22d3ee}.DOWN{background:#ef444422;color:var(--dn)}.NEUTRAL{background:#8a93ad22;color:var(--mut)}
+.price{font-size:24px;font-weight:800;margin:6px 0}.sym{font-weight:700;cursor:pointer}
+button.pri{background:linear-gradient(90deg,#7c5cff,#5b8cff);border:0;color:#fff;padding:10px 18px;border-radius:10px;font-weight:700;cursor:pointer}
+select,input{background:#0e1424;border:1px solid var(--line);color:var(--txt);padding:9px 10px;border-radius:10px;width:100%}
+label{font-size:12px;color:var(--mut);display:block;margin-bottom:4px}.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;align-items:end}
+.kpi{font-size:22px;font-weight:800}.pos{color:var(--up)}.neg{color:var(--dn)}
+.warn{background:#f59e0b1a;border:1px solid #f59e0b55;color:var(--warn);padding:10px 14px;border-radius:12px;margin-bottom:14px;font-size:13px}
+.two{display:grid;grid-template-columns:2fr 1fr;gap:16px}@media(max-width:900px){.two{grid-template-columns:1fr}}
+.tiny{font-size:12px;line-height:1.6}
+</style></head><body><div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect}=React;
+const money=v=>(v<0?"-":"")+"$"+Math.abs(v).toLocaleString(undefined,{maximumFractionDigits:0});
+const fmt=v=>v==null?"-":(v>=100?v.toFixed(2):v>=1?v.toFixed(3):v.toFixed(5));
+const api=(u,b)=>fetch(u,b?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}:{}).then(r=>r.json());
+
+function TV({sym}){
+  const id="tv_"+sym;
+  useEffect(()=>{ if(!window.TradingView)return;
+    new TradingView.widget({container_id:id,symbol:"BINANCE:"+sym+".P",interval:"60",theme:"dark",style:"1",locale:"en",autosize:true,allow_symbol_change:true,hide_side_toolbar:false});
+  },[sym]);
+  return <div id={id} key={sym} style={{height:540}}/>;
+}
+
+function Dashboard({states,pick}){
+  return <div className="grid">{states.map(s=> s.error ? <div className="card" key={s.symbol}>{s.symbol}: {s.error}</div> :
+    <div className="card" key={s.symbol}>
+      <div className="row"><span className="sym" onClick={()=>pick(s.symbol)}>{s.symbol.replace("USDT","")}<span className="mut">/USDT</span></span><span className={"badge "+s.regime}>{s.regime}</span></div>
+      <div className="price">{fmt(s.price)}</div>
+      <div className="row mut"><span>PDH {fmt(s.pdh)}</span><span>PDL {fmt(s.pdl)}</span></div>
+      <hr style={{borderColor:"var(--line)"}}/>
+      <div className="tiny"><b>Grid model:</b> {s.grid_gate ? <span className="pos">gate OPEN</span> : <span className="mut">gate closed</span>}
+        {s.grid_gate&&s.plan&&<div className="mut">{s.plan.levels} levels · step {fmt(s.plan.spacing)} · range {fmt(s.plan.low)}–{fmt(s.plan.high)} · stops {fmt(s.plan.stop_lo)} / {fmt(s.plan.stop_hi)}</div>}
+        <div style={{marginTop:6}}><b>Sweep model:</b> <span className="mut">{s.trend_signal}</span></div></div>
+      <div className="mut" style={{marginTop:8}}>updated {s.updated}{s.synthetic?" · SYNTHETIC data":""}</div>
+    </div>)}</div>;
+}
+
+function Equity({data,cap}){
+  if(!data||data.length<2)return null;
+  const W=900,H=220,mn=Math.min(...data,cap),mx=Math.max(...data,cap);
+  const pts=data.map((v,i)=>`${(i/(data.length-1))*W},${H-((v-mn)/(mx-mn||1))*(H-20)-10}`).join(" ");
+  const base=H-((cap-mn)/(mx-mn||1))*(H-20)-10;
+  return <svg viewBox={`0 0 ${W} ${H}`} style={{width:"100%"}}><line x1="0" x2={W} y1={base} y2={base} stroke="#8a93ad55" strokeDasharray="4"/>
+    <polyline fill="none" stroke="#7c5cff" strokeWidth="2.5" points={pts}/></svg>;
+}
+
+function Backtest({meta}){
+  const [f,setF]=useState({model:"grid",symbol:"BTCUSDT",years:1,capital:10000,leverage:10,risk:0.02});
+  const [r,setR]=useState(null),[busy,setBusy]=useState(false);
+  const set=(k,v)=>setF({...f,[k]:v});
+  const run=()=>{setBusy(true);api("/api/backtest",f).then(setR).finally(()=>setBusy(false));};
+  return <div>
+    <div className="card" style={{marginBottom:16}}><div className="form">
+      <div><label>Model</label><select value={f.model} onChange={e=>set("model",e.target.value)}>{Object.entries(meta.models).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></div>
+      <div><label>Pair</label><select value={f.symbol} onChange={e=>set("symbol",e.target.value)}>{meta.symbols.map(s=><option key={s}>{s}</option>)}</select></div>
+      <div><label>Years</label><input type="number" step="0.5" min="0.25" max="2" value={f.years} onChange={e=>set("years",+e.target.value)}/></div>
+      <div><label>Capital $</label><input type="number" value={f.capital} onChange={e=>set("capital",+e.target.value)}/></div>
+      <div><label>Max leverage</label><input type="number" value={f.leverage} onChange={e=>set("leverage",+e.target.value)}/></div>
+      <div><label>Risk / stop-out</label><input type="number" step="0.005" value={f.risk} onChange={e=>set("risk",+e.target.value)}/></div>
+      <button className="pri" onClick={run} disabled={busy}>{busy?"Running…":"Run backtest"}</button></div></div>
+    {r&&r.synthetic&&<div className="warn">Binance data was unreachable, so this ran on SYNTHETIC candles. Results are not real.</div>}
+    {r&&r.final!=null&&<div className="two"><div className="card"><div className="mut">{r.model} · {r.symbol} · {r.bars} hourly bars</div><Equity data={r.equity} cap={f.capital}/></div>
+      <div className="card"><div className="mut">Return</div><div className={"kpi "+(r.ret>=0?"pos":"neg")}>{(r.ret*100).toFixed(1)}%</div>
+        <div className="mut">Profit</div><div className={"kpi "+(r.ret>=0?"pos":"neg")}>{money(r.final-f.capital)}</div>
+        <div className="mut">Max drawdown</div><div className="kpi">{(r.max_dd*100).toFixed(1)}%</div>
+        <div className="tiny mut" style={{marginTop:8}}>Fees {money(r.fees)} · grid round trips {r.grid_rt} · grid stops {r.grid_stops} · trend trades {r.trend_trades} · buy&hold {(r.bh*100).toFixed(0)}%{r.liq?" · LIQUIDATED":""}</div></div></div>}
+  </div>;
+}
+
+function App(){
+  const [tab,setTab]=useState("dash"),[meta,setMeta]=useState(null),[live,setLive]=useState({states:[],bot:{}}),[sym,setSym]=useState("BTCUSDT");
+  const load=()=>api("/api/live").then(setLive);
+  useEffect(()=>{api("/api/meta").then(setMeta);load();const t=setInterval(load,30000);return()=>clearInterval(t)},[]);
+  const toggle=()=>api("/api/bot",{running:!live.bot.running}).then(()=>load());
+  const pick=s=>{setSym(s);setTab("live")};
+  if(!meta)return <div style={{padding:40}}>Loading…</div>;
+  const st=live.states.find(s=>s.symbol===sym);
+  return <div>
+    <header><span className="logo">◆ FUTURES ALGO BOT</span>
+      <nav>{[["dash","Dashboard"],["bt","Backtest"],["live","Live chart"]].map(([k,n])=><button key={k} className={tab===k?"on":""} onClick={()=>setTab(k)}>{n}</button>)}</nav>
+      <span className="sp"/><span className="mut">mode: {live.bot.mode||"paper"} (signals only)</span>
+      <button className="pri" onClick={toggle}>{live.bot.running?"Stop auto-refresh":"Start live scan"}</button></header>
+    <main>
+      {live.states.some(s=>s.synthetic)&&<div className="warn">Some live data is SYNTHETIC (Binance unreachable from this machine).</div>}
+      {tab==="dash"&&<Dashboard states={live.states} pick={pick}/>}
+      {tab==="bt"&&<Backtest meta={meta}/>}
+      {tab==="live"&&<div className="two"><div className="card"><div className="row" style={{marginBottom:8}}>
+          <select style={{width:180}} value={sym} onChange={e=>setSym(e.target.value)}>{meta.symbols.map(s=><option key={s}>{s}</option>)}</select></div><TV sym={sym}/></div>
+        <div className="card">{st&&!st.error?<div className="tiny"><div className="row"><b>{sym}</b><span className={"badge "+st.regime}>{st.regime}</span></div>
+          <div className="price">{fmt(st.price)}</div>PDH {fmt(st.pdh)}<br/>PDL {fmt(st.pdl)}<br/>ATR(1h) {fmt(st.atr)}<hr style={{borderColor:"var(--line)"}}/>
+          <b>Grid:</b> {st.grid_gate?"gate OPEN":"gate closed"}{st.grid_gate&&st.plan&&<div className="mut">{st.plan.levels} levels, step {fmt(st.plan.spacing)}<br/>range {fmt(st.plan.low)} – {fmt(st.plan.high)}<br/>stops {fmt(st.plan.stop_lo)} / {fmt(st.plan.stop_hi)}</div>}
+          <div style={{marginTop:8}}><b>Sweep model:</b><div className="mut">{st.trend_signal}</div></div></div>:<div className="mut">No data</div>}</div></div>}
+    </main></div>;
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script></body></html>

@@ -1,0 +1,147 @@
+# Bot2 Default Configuration
+# All settings can be overridden by config.yaml, environment variables (ALGOBOT_*), or runtime
+
+engine:
+  mode: "paper"              # live, paper, backtest
+  symbols: ["*"]
+  timeframe: "1h"            # Primary timeframe
+  loop_interval: 60          # Main loop interval (seconds)
+  max_concurrent_strategies: 5
+
+risk:
+  max_leverage: 10.0
+  max_position_pct: 0.2
+  max_drawdown_pct: 0.15
+  position_sizing_method: "volatility_target"
+  vol_target_annual: 0.15
+  correlation_window: 168
+  max_correlation: 0.7
+
+portfolio:
+  starting_capital: 10000.0
+  max_symbols: 7
+  rebalance_interval: 3600
+  compound_profits: true
+
+data:
+  cache_dir: "data/cache"
+  providers: ["binance"]
+  default_provider: "binance"
+  refresh_interval: 60
+
+broker:
+  type: "mock"               # mock, binance, bybit, okx
+  testnet: true
+  api_key: ""                # Set via env: ALGOBOT_BROKER_API_KEY
+  api_secret: ""             # Set via env: ALGOBOT_BROKER_API_SECRET
+
+alerts:
+  enabled: false
+  channels:
+    telegram:
+      enabled: false
+      bot_token: ""          # Set via env: ALGOBOT_TELEGRAM_TOKEN
+      chat_id: ""            # Set via env: ALGOBOT_TELEGRAM_CHAT_ID
+    discord:
+      enabled: false
+      webhook_url: ""        # Set via env: ALGOBOT_DISCORD_WEBHOOK
+    email:
+      enabled: false
+      smtp_host: ""
+      smtp_port: 587
+      username: ""
+      password: ""           # Set via env: ALGOBOT_EMAIL_PASSWORD
+      from_addr: ""
+      to_addrs: []
+    webhook:
+      enabled: false
+      url: ""
+    console:
+      enabled: true
+    file:
+      enabled: true
+      path: "logs/alerts.log"
+
+logging:
+  level: "INFO"
+  log_dir: "logs"
+  json_format: true
+  max_bytes: 10485760
+  backup_count: 10
+
+health:
+  enabled: true
+  check_interval: 30
+  thresholds:
+    cpu_percent: 80
+    memory_percent: 85
+    disk_percent: 90
+    latency_ms: 5000
+    error_rate: 0.1
+
+persistence:
+  enabled: true
+  snapshot_dir: "snapshots"
+  interval: 300
+  max_snapshots: 100
+  compression: true
+
+strategies:
+  hybrid_v2:
+    enabled: true
+    symbols: ["*"]
+    params:
+      # Capital & Leverage
+      starting_capital: 10000.0
+      max_leverage: 10.0
+      utilization: 0.5
+
+      # Vol-Targeted Risk
+      vol_target_annual: 0.15
+      grid_vol_fraction: 0.5
+      trend_vol_fraction: 0.3
+      max_portfolio_risk: 0.06
+
+      # Regime Detection (Stricter)
+      er_lo: 0.05
+      er_hi: 0.16
+      er_window: 96
+      ema_fast: 20
+      ema_slow: 50
+      ema_trend: 200
+      regime_confirm_bars: 3
+
+      # ADX Gate
+      adx_window: 14
+      adx_threshold: 25.0
+
+      # Grid Parameters
+      grid_atr_mult: 6.0
+      grid_n_min: 5
+      grid_n_max: 8
+      grid_min_spacing_pct: 0.0025
+      grid_max_age_hours: 72
+      grid_drift_frac: 0.4
+      grid_cooldown_hours: 48
+      grid_regime_exit: true
+      grid_ema200_band_pct: 0.02
+      grid_ema_spread_atr_max: 0.3
+
+      # Trend Parameters
+      trend_sweep_atr: 0.1
+      trend_run_min_atr: 0.8
+      trend_pullback_atr: 0.3
+      trend_sl_atr: 1.8
+      trend_tp2_R: 4.0
+      trend_setup_expiry_hours: 24
+      trend_cooldown_hours: 6
+      trend_time_stop_hours: 120
+      trend_volume_confirm: true
+      trend_volume_mult: 1.5
+
+      # Costs
+      maker_fee: 0.0002
+      taker_fee: 0.0005
+      slippage: 0.0002
+      funding_rate: 0.0001
+      mmr: 0.005

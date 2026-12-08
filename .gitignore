@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+parts/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+logs/
+*.log
+
+# Data & caches
+data/cache/
+*.csv
+*.parquet
+
+# State / snapshots (runtime artifacts — may contain positions/orders)
+engine_state.json
+snapshots/
+data/snapshots/
+
+# Secrets / config with real API keys — NEVER commit
+config.yaml
+.env
+.env.local
+.env.*.local
+
+# OS
+Thumbs.db
+ehthumbs.db
+
+# Misc
+coverage.xml
+.pytest_cache/
+.tox/

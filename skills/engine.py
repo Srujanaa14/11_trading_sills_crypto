@@ -1,0 +1,682 @@
+"""
+Main Trading Engine for Crypto Futures.
+Orchestrates all components: strategies, risk, execution, portfolio, data.
+"""
+import logging
+import asyncio
+from typing import Dict, List, Optional, Any, Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+import signal
+
+from .strategy_base import Signal, SignalAction
+
+logger = logging.getLogger(__name__)
+
+
+class EngineState(Enum):
+    """Engine state."""
+    STOPPED = "stopped"
+    STARTING = "starting"
+    RUNNING = "running"
+    PAUSED = "paused"
+    STOPPING = "stopping"
+    ERROR = "error"
+
+
+class EngineMode(Enum):
+    """Engine operating mode."""
+    LIVE = "live"
+    PAPER = "paper"
+    BACKTEST = "backtest"
+
+
+@dataclass
+class EngineConfig:
+    """Engine configuration."""
+    mode: EngineMode = EngineMode.PAPER
+    name: str = "crypto-futures-bot"
+
+    # Trading
+    symbols: List[str] = field(default_factory=list)
+    timeframe: str = "1h"
+
+    # Capital
+    initial_capital: Decimal = Decimal("100000")
+    base_currency: str = "USDT"
+
+    # Risk
+    max_total_exposure_pct: Decimal = Decimal("1.0")
+    max_position_size_pct: Decimal = Decimal("0.1")
+    max_leverage: Decimal = Decimal("10")
+    daily_loss_limit_pct: Decimal = Decimal("0.05")
+    max_drawdown_pct: Decimal = Decimal("0.20")
+
+    # Execution
+    default_execution_algo: str = "adaptive"
+    max_slippage_bps: Decimal = Decimal("50")
+
+    # Data
+    data_provider: str = "mock"
+    lookback_bars: int = 500
+
+    # Reporting
+    report_interval_sec: int = 300  # 5 minutes
+    snapshot_interval_sec: int = 60
+
+    # Persistence
+    state_file: str = "engine_state.json"
+    save_state_interval_sec: int = 300
+
+
+class TradingEngine:
+    """
+    Main trading engine orchestrating all components.
+    """
+
+    def __init__(self, config: EngineConfig):
+        self.config = config
+        self.state = EngineState.STOPPED
+        self.mode = config.mode
+
+        # Core components (initialized in start)
+        self.data_manager = None
+        self.broker = None
+        self.risk_manager = None
+        self.position_manager = None
+        self.order_manager = None
+        self.portfolio_manager = None
+        self.execution_engine = None
+        self.alert_manager = None
+        self.reporting_engine = None
+
+        # Strategies
+        self.strategies: Dict[str, Any] = {}
+        self.strategy_configs: Dict[str, Any] = {}
+
+        # State
+        self.start_time: Optional[datetime] = None
+        self.last_report_time: Optional[datetime] = None
+        self.last_snapshot_time: Optional[datetime] = None
+        self.last_state_save: Optional[datetime] = None
+
+        # Tasks
+        self._main_task: Optional[asyncio.Task] = None
+        self._report_task: Optional[asyncio.Task] = None
+        self._snapshot_task: Optional[asyncio.Task] = None
+        self._state_save_task: Optional[asyncio.Task] = None
+
+        # Callbacks
+        self.on_state_change: Optional[Callable] = None
+        self.on_error: Optional[Callable] = None
+        self.on_trade: Optional[Callable] = None
+        self.on_position_change: Optional[Callable] = None
+
+        # Metrics
+        self.metrics = {
+            "trades": 0,
+            "errors": 0,
+            "uptime_sec": 0,
+            "last_bar_time": None
+        }
+
+    async def initialize(self):
+        """Initialize all components."""
+        logger.info(f"Initializing engine: {self.config.name}")
+
+        # Import components locally to avoid circular imports
+        from .data_manager import DataManager, MockDataProvider, DataFrequency
+        from .risk import RiskManager, RiskConfig
+        from .position_manager import PositionManager
+        from .order_manager import OrderManager
+        from .portfolio import PortfolioManager
+        from .execution import ExecutionEngine, ExecutionParams
+        from .alerts import AlertManager, AlertConfig, AlertChannel
+        from .reporting import ReportingEngine
+
+        # Data Manager
+        self.data_manager = DataManager(self.config.__dict__)
+
+        # Register data provider
+        if self.config.data_provider == "mock":
+            provider = MockDataProvider()
+            self.data_manager.register_rest_provider("mock", provider)
+            self.data_manager.register_ws_provider("mock", provider)
+
+        await self.data_manager.start()
+
+        # Load historical data for strategies
+        await self._load_historical_data()
+
+        # Broker (mock for paper/backtest)
+        if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
+            from .broker import MockBroker
+            self.broker = MockBroker({"initial_balance": float(self.config.initial_capital)})
+        else:
+            # Live broker would be configured here
+            raise NotImplementedError("Live trading not yet implemented")
+
+        await self.broker.connect()
+
+        # Risk Manager
+        # Risk manager (paper mode: minimal, no live client/universe)
+        self.risk_manager = None
+
+        # Position Manager
+        self.position_manager = PositionManager()
+        self.position_manager.on_position_close = self._on_position_closed
+
+        # Order Manager
+        self.order_manager = OrderManager(broker=self.broker)
+        await self.order_manager.start()
+
+        # Portfolio Manager
+        self.portfolio_manager = PortfolioManager(
+            broker=self.broker,
+            position_manager=self.position_manager
+        )
+        await self.portfolio_manager.initialize()
+
+        # Execution Engine
+        exec_params = ExecutionParams(
+            max_slippage_bps=self.config.max_slippage_bps
+        )
+        self.execution_engine = ExecutionEngine(
+            config={"execution": exec_params.__dict__, "mode": self.mode.value},
+            broker=self.broker,
+            market_data=self.data_manager,
+            order_manager=self.order_manager,
+            position_manager=self.position_manager
+        )
+
+        # Alert Manager
+        alert_config = AlertConfig(
+            channels=[AlertChannel.CONSOLE, AlertChannel.FILE],
+            log_file="logs/engine_alerts.log"
+        )
+        self.alert_manager = AlertManager(alert_config)
+        await self.alert_manager.start()
+
+        # Reporting Engine
+        self.reporting_engine = ReportingEngine()
+
+        # Load strategies
+        await self._load_strategies()
+
+        # Setup signal handlers
+        self._setup_signals()
+
+        logger.info("Engine initialization complete")
+
+    async def _load_historical_data(self):
+        """Load historical data for all symbols."""
+        from .data_manager import DataFrequency
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=30)
+
+        for symbol in self.config.symbols:
+            await self.data_manager.get_historical_data(
+                symbol,
+                DataFrequency(self.config.timeframe),
+                start_time,
+                end_time,
+                limit=self.config.lookback_bars
+            )
+
+    async def _load_strategies(self):
+        """Load and initialize strategies."""
+        # This would be configured via config file or strategy registry
+        # For now, strategies are added via add_strategy()
+        pass
+
+    def add_strategy(self, strategy: Any, config: Dict):
+        """Add a strategy to the engine."""
+        self.strategies[strategy.name] = strategy
+        self.strategy_configs[strategy.name] = config
+
+        # Set up strategy callbacks
+        strategy.on_signal = self._on_strategy_signal
+        strategy.on_position_open = self._on_strategy_position_open
+        strategy.on_position_close = self._on_strategy_position_close
+
+        # Initialize strategy with market data (best-effort)
+        from .data_manager import DataFrequency
+        for symbol in strategy.symbols:
+            try:
+                bar = self.data_manager.get_latest_bar(symbol, DataFrequency(self.config.timeframe))
+                if bar:
+                    strategy.update_market_data(bar)
+            except Exception:
+                pass
+
+        logger.info(f"Added strategy: {strategy.name}")
+
+    async def start(self):
+        """Start the trading engine."""
+        if self.state != EngineState.STOPPED:
+            logger.warning(f"Engine already running: {self.state}")
+            return
+
+        self.state = EngineState.STARTING
+        self._notify_state_change()
+
+        try:
+            await self.initialize()
+
+            self.state = EngineState.RUNNING
+            self.start_time = datetime.now(timezone.utc)
+            self._notify_state_change()
+
+            # Start background tasks
+            self._main_task = asyncio.create_task(self._main_loop())
+            self._report_task = asyncio.create_task(self._report_loop())
+            self._snapshot_task = asyncio.create_task(self._snapshot_loop())
+            self._state_save_task = asyncio.create_task(self._state_save_loop())
+
+            logger.info(f"Engine started in {self.mode.value} mode")
+
+            # Send startup alert
+            self.alert_manager.info(
+                title="Engine Started",
+                message=f"{self.config.name} started in {self.mode.value} mode",
+                metadata={"mode": self.mode.value, "symbols": self.config.symbols}
+            )
+
+        except Exception as e:
+            self.state = EngineState.ERROR
+            self._notify_state_change()
+            logger.error(f"Failed to start engine: {e}")
+            if self.on_error:
+                await self.on_error(e)
+            raise
+
+    async def stop(self):
+        """Stop the trading engine."""
+        if self.state == EngineState.STOPPED:
+            return
+
+        logger.info("Stopping engine...")
+        self.state = EngineState.STOPPING
+        self._notify_state_change()
+
+        # Cancel background tasks
+        for task in [self._main_task, self._report_task, self._snapshot_task, self._state_save_task]:
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        # Close all positions if configured
+        if self.config.mode != EngineMode.BACKTEST:
+            await self._close_all_positions("engine_stop")
+
+        # Cancel all orders
+        await self.order_manager.cancel_all_orders()
+
+        # Stop components
+        await self.alert_manager.stop()
+        await self.order_manager.stop()
+        await self.data_manager.stop()
+        await self.broker.disconnect()
+
+        # Save final state
+        await self._save_state()
+
+        self.state = EngineState.STOPPED
+        self._notify_state_change()
+
+        logger.info("Engine stopped")
+
+    async def pause(self):
+        """Pause trading (keep connections alive)."""
+        if self.state == EngineState.RUNNING:
+            self.state = EngineState.PAUSED
+            self._notify_state_change()
+            logger.info("Engine paused")
+            self.alert_manager.warning("Engine Paused", "Trading engine paused by user")
+
+    async def resume(self):
+        """Resume trading."""
+        if self.state == EngineState.PAUSED:
+            self.state = EngineState.RUNNING
+            self._notify_state_change()
+            logger.info("Engine resumed")
+            self.alert_manager.info("Engine Resumed", "Trading engine resumed")
+
+    async def _main_loop(self):
+        """Main trading loop."""
+        while self.state == EngineState.RUNNING:
+            try:
+                # Check for pause
+                while self.state == EngineState.PAUSED:
+                    await asyncio.sleep(1)
+
+                if self.state != EngineState.RUNNING:
+                    break
+
+                # Process each symbol
+                for symbol in self.config.symbols:
+                    await self._process_symbol(symbol)
+
+                # Update metrics
+                self.metrics["uptime_sec"] = (datetime.now(timezone.utc) - self.start_time).total_seconds()
+
+                # Sleep until next bar
+                await self._sleep_until_next_bar()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Main loop error: {e}")
+                self.metrics["errors"] += 1
+                if self.on_error:
+                    await self.on_error(e)
+                await asyncio.sleep(5)  # Brief pause on error
+
+    async def _process_symbol(self, symbol: str):
+        """Process a single symbol."""
+        from .data_manager import DataFrequency
+        # Get latest market data
+        bar = self.data_manager.get_latest_bar(symbol, DataFrequency(self.config.timeframe))
+        if not bar:
+            return
+
+        self.metrics["last_bar_time"] = bar.timestamp
+
+        # Update portfolio
+        await self.portfolio_manager.sync_balances()
+        self.portfolio_manager.take_snapshot()
+
+        # Update positions with current price
+        for pos_id, position in list(self.position_manager.positions.items()):
+            if position.symbol == symbol:
+                self.position_manager.update_position(pos_id, bar.close)
+
+        # Check risk limits
+        if self.risk_manager is not None:
+            violations = self.risk_manager.check_all_limits(
+                self.portfolio_manager.get_total_equity(),
+                self.position_manager.get_all_positions()
+            )
+            if violations:
+                for v in violations:
+                    self.alert_manager.warning(
+                        title=f"Risk Limit: {v['type']}",
+                        message=f"{v.get('symbol', 'Portfolio')}: {v}",
+                        metadata=v
+                    )
+
+        # Run strategies for this symbol
+        for strategy_name, strategy in self.strategies.items():
+            if symbol in strategy.symbols:
+                try:
+                    # Update strategy market data
+                    strategy.update_market_data(bar)
+
+                    # Generate signal
+                    signal = await strategy.on_bar(bar)
+
+                    if signal and signal.action != SignalAction.NO_ACTION:
+                        await self._process_signal(signal)
+
+                except Exception as e:
+                    logger.error(f"Strategy {strategy_name} error on {symbol}: {e}")
+                    self.metrics["errors"] += 1
+
+    async def _process_signal(self, signal: Signal):
+        """Process a trading signal."""
+        logger.info(f"Processing signal: {signal.action.value} {signal.symbol} ({signal.strategy})")
+
+        # Risk check
+        if signal.size:
+            allowed, reason = await self.risk_manager.check_order(
+                signal.symbol,
+                "buy" if "long" in signal.action.value else "sell",
+                signal.size,
+                signal.price or self.data_manager.get_latest_price(signal.symbol),
+                self.portfolio_manager.get_total_equity(),
+                self.position_manager.get_all_positions()
+            )
+            if not allowed:
+                logger.warning(f"Signal rejected by risk: {reason}")
+                self.alert_manager.warning(
+                    title="Signal Rejected",
+                    message=f"{signal.strategy} {signal.symbol}: {reason}"
+                )
+                return
+
+        # Execute via execution engine
+        result = await self.execution_engine.execute_order(
+            symbol=signal.symbol,
+            side="buy" if "long" in signal.action.value else "sell",
+            quantity=signal.size or Decimal("0"),
+            order_type="market" if not signal.price else "limit",
+            price=signal.price,
+            strategy=signal.strategy,
+            stop_loss=signal.stop_loss,
+            take_profit=signal.take_profit,
+            trailing_stop=signal.trailing_stop
+        )
+
+        if result.success:
+            self.metrics["trades"] += 1
+
+            if self.on_trade:
+                await self.on_trade(result)
+
+            self.alert_manager.info(
+                title=f"Order Filled: {signal.symbol}",
+                message=f"{signal.action.value} {result.filled_quantity} @ {result.avg_fill_price}",
+                symbol=signal.symbol,
+                strategy=signal.strategy,
+                metadata=result.to_dict()
+            )
+        else:
+            self.alert_manager.error(
+                title=f"Order Failed: {signal.symbol}",
+                message=result.error or "Unknown error",
+                symbol=signal.symbol,
+                strategy=signal.strategy
+            )
+
+    async def _on_strategy_signal(self, signal: Signal):
+        """Callback for strategy signals."""
+        await self._process_signal(signal)
+
+    async def _on_strategy_position_open(self, position):
+        """Callback for strategy position open."""
+        pass
+
+    async def _on_strategy_position_close(self, position):
+        """Callback for strategy position close."""
+        pass
+
+    def _on_position_closed(self, position):
+        """Callback when position is closed."""
+        # Record trade for reporting
+        trade = create_trade_from_position(position, position.exit_price, position.exit_reason)
+        self.reporting_engine.add_trade(trade)
+
+        # Update portfolio
+        self.portfolio_manager.take_snapshot()
+
+        if self.on_position_change:
+            self.on_position_change(position)
+
+    def create_trade_from_position(self, position, exit_price, exit_reason):
+        """Create trade record from closed position."""
+        from .reporting import create_trade_from_position
+        return create_trade_from_position(position, exit_price, exit_reason)
+
+    async def _close_all_positions(self, reason: str):
+        """Close all open positions."""
+        for pos_id, position in list(self.position_manager.positions.items()):
+            price = self.data_manager.get_latest_price(position.symbol)
+            if price:
+                await self.position_manager.close_position(pos_id, price, reason)
+
+    async def _report_loop(self):
+        """Periodic reporting loop."""
+        while self.state in (EngineState.RUNNING, EngineState.PAUSED):
+            try:
+                await asyncio.sleep(self.config.report_interval_sec)
+
+                if self.state not in (EngineState.RUNNING, EngineState.PAUSED):
+                    break
+
+                await self._generate_report()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Report loop error: {e}")
+
+    async def _snapshot_loop(self):
+        """Periodic snapshot loop."""
+        while self.state in (EngineState.RUNNING, EngineState.PAUSED):
+            try:
+                await asyncio.sleep(self.config.snapshot_interval_sec)
+
+                if self.state not in (EngineState.RUNNING, EngineState.PAUSED):
+                    break
+
+                self.portfolio_manager.take_snapshot()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Snapshot loop error: {e}")
+
+    async def _state_save_loop(self):
+        """Periodic state save loop."""
+        while self.state in (EngineState.RUNNING, EngineState.PAUSED):
+            try:
+                await asyncio.sleep(self.config.save_state_interval_sec)
+
+                if self.state not in (EngineState.RUNNING, EngineState.PAUSED):
+                    break
+
+                await self._save_state()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"State save loop error: {e}")
+
+    async def _generate_report(self):
+        """Generate and log performance report."""
+        equity = self.portfolio_manager.get_total_equity()
+        daily_pnl = self.portfolio_manager.get_daily_pnl()
+        drawdown = self.portfolio_manager.get_drawdown()
+
+        report = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "equity": str(equity),
+            "daily_pnl": str(daily_pnl),
+            "drawdown_pct": float(drawdown * 100),
+            "open_positions": len(self.position_manager.positions),
+            "total_trades": self.metrics["trades"],
+            "uptime_hours": self.metrics["uptime_sec"] / 3600
+        }
+
+        logger.info(f"Status: Equity={equity}, Daily PnL={daily_pnl}, DD={drawdown*100:.2f}%, Positions={len(self.position_manager.positions)}")
+
+        # Check daily loss limit
+        if abs(daily_pnl) > self.config.initial_capital * self.config.daily_loss_limit_pct:
+            if daily_pnl < 0:
+                self.alert_manager.critical(
+                    title="Daily Loss Limit Exceeded",
+                    message=f"Daily loss {daily_pnl} exceeds limit {self.config.daily_loss_limit_pct*100}%"
+                )
+                # Could auto-pause here
+
+    async def _save_state(self):
+        """Save engine state to file."""
+        import json
+        import os
+
+        os.makedirs(os.path.dirname(self.config.state_file) or ".", exist_ok=True)
+
+        state = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "mode": self.mode.value,
+            "state": self.state.value,
+            "metrics": self.metrics,
+            "position_manager": self.position_manager.to_dict(),
+            "order_manager": self.order_manager.to_dict(),
+            "portfolio": self.portfolio_manager.to_dict()
+        }
+
+        def _json_default(obj):
+            if isinstance(obj, datetime):
+                return obj.isoformat()
+            if isinstance(obj, Decimal):
+                return str(obj)
+            raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+        with open(self.config.state_file, 'w') as f:
+            json.dump(state, f, indent=2, default=_json_default)
+
+        self.last_state_save = datetime.now(timezone.utc)
+
+    async def load_state(self, filepath: str):
+        """Load engine state from file."""
+        import json
+
+        with open(filepath, 'r') as f:
+            state = json.load(f)
+
+        # Restore components
+        self.position_manager = PositionManager.from_dict(state["position_manager"])
+        self.order_manager = OrderManager.from_dict(state["order_manager"], broker=self.broker)
+        self.portfolio_manager = PortfolioManager.from_dict(
+            state["portfolio"], broker=self.broker, position_manager=self.position_manager
+        )
+
+        logger.info(f"State loaded from {filepath}")
+
+    def _sleep_until_next_bar(self):
+        """Sleep until next bar time."""
+        # Simplified: just sleep for a short interval
+        # In production, calculate exact time to next bar
+        return asyncio.sleep(1)
+
+    def _setup_signals(self):
+        """Setup signal handlers for graceful shutdown."""
+        def signal_handler(signum, frame):
+            logger.info(f"Received signal {signum}, initiating shutdown...")
+            asyncio.create_task(self.stop())
+
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+
+    def _notify_state_change(self):
+        """Notify state change callback."""
+        if self.on_state_change:
+            self.on_state_change(self.state)
+
+    def get_status(self) -> Dict:
+        """Get engine status."""
+        return {
+            "name": self.config.name,
+            "state": self.state.value,
+            "mode": self.mode.value,
+            "uptime_sec": self.metrics["uptime_sec"],
+            "equity": str(self.portfolio_manager.get_total_equity()) if self.portfolio_manager else "0",
+            "daily_pnl": str(self.portfolio_manager.get_daily_pnl()) if self.portfolio_manager else "0",
+            "drawdown_pct": float(self.portfolio_manager.get_drawdown() * 100) if self.portfolio_manager else 0,
+            "open_positions": len(self.position_manager.positions) if self.position_manager else 0,
+            "active_orders": len(self.order_manager.get_active_orders()) if self.order_manager else 0,
+            "strategies": {name: s.get_stats() for name, s in self.strategies.items()},
+            "metrics": self.metrics
+        }
+
+
+async def create_engine(config: EngineConfig) -> TradingEngine:
+    """Factory function to create and initialize engine."""
+    engine = TradingEngine(config)
+    return engine
