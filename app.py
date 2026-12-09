@@ -100,4 +100,5 @@ def bot():
 # NOTE: live mode is PAPER/SIGNAL only. To trade for real, add ccxt/Binance order calls where the
 # plan and signals are produced (live_state) - with API keys in env vars, testnet first.
 if __name__ == "__main__":
-    app.run(port=5000, debug=False)
+    import os
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
