@@ -3,3 +3,8 @@ requests
 pandas
 numpy
 websocket-client
+aiohttp
+click
+psutil
+pyyaml
+python-dotenv
