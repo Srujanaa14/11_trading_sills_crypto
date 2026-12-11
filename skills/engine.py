@@ -12,6 +12,10 @@ from decimal import Decimal
 import signal
 
 from .strategy_base import Signal, SignalAction
+from .scanner import RegimeGatedScanner, ScannerConfig, TradeSetup, SetupType
+from .entry import RegimeAwareEntryTimer, EntryConfig, EntryOrder, EntrySignal
+from data.binance import BinanceClient
+from data.symbols import SymbolUniverse
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +96,14 @@ class TradingEngine:
         self.alert_manager = None
         self.reporting_engine = None
 
+        # Scanner and Entry components
+        self.scanner: Optional[RegimeGatedScanner] = None
+        self.entry_timer: Optional[RegimeAwareEntryTimer] = None
+        self.symbol_universe: Optional[SymbolUniverse] = None
+        self.binance_client: Optional[BinanceClient] = None
+        self._scanner_config: Optional[ScannerConfig] = None
+        self._entry_config: Optional[EntryConfig] = None
+
         # Strategies
         self.strategies: Dict[str, Any] = {}
         self.strategy_configs: Dict[str, Any] = {}
@@ -101,12 +113,14 @@ class TradingEngine:
         self.last_report_time: Optional[datetime] = None
         self.last_snapshot_time: Optional[datetime] = None
         self.last_state_save: Optional[datetime] = None
+        self.last_scan_time: Optional[datetime] = None
 
         # Tasks
         self._main_task: Optional[asyncio.Task] = None
         self._report_task: Optional[asyncio.Task] = None
         self._snapshot_task: Optional[asyncio.Task] = None
         self._state_save_task: Optional[asyncio.Task] = None
+        self._scan_task: Optional[asyncio.Task] = None
 
         # Callbacks
         self.on_state_change: Optional[Callable] = None
@@ -205,10 +219,45 @@ class TradingEngine:
         # Load strategies
         await self._load_strategies()
 
+        # Initialize Scanner and Entry Timer
+        await self._initialize_scanner_and_entry()
+
         # Setup signal handlers
         self._setup_signals()
 
         logger.info("Engine initialization complete")
+
+    async def _on_entry_filled(self, entry_order):
+        """Callback when an entry order is filled - execute the trade."""
+        try:
+            logger.info(f"Entry filled: {entry_order.id} {entry_order.symbol} {entry_order.direction} @ {entry_order.filled_price}")
+
+            # Create signal for execution
+            from .data_manager import Signal, SignalAction
+            action = SignalAction.BUY if entry_order.direction == 1 else SignalAction.SELL
+
+            signal = Signal(
+                symbol=entry_order.symbol,
+                action=action,
+                size=Decimal(str(entry_order.quantity)),
+                price=Decimal(str(entry_order.filled_price)),
+                strategy="RegimeGatedScanner",
+                stop_loss=Decimal(str(entry_order.stop_loss)),
+                take_profit=Decimal(str(entry_order.take_profit_1)),
+                trailing_stop=None,
+                metadata={
+                    "entry_order_id": entry_order.id,
+                    "setup_type": entry_order.setup.setup_type.value,
+                    "regime": entry_order.setup.regime.name_str,
+                    "leverage": entry_order.leverage
+                }
+            )
+
+            # Process through normal execution pipeline
+            await self._process_signal(signal)
+
+        except Exception as e:
+            logger.error(f"Error processing filled entry order: {e}")
 
     async def _load_historical_data(self):
         """Load historical data for all symbols."""
@@ -230,6 +279,86 @@ class TradingEngine:
         # This would be configured via config file or strategy registry
         # For now, strategies are added via add_strategy()
         pass
+
+    async def _initialize_scanner_and_entry(self):
+        """Initialize the regime-gated scanner and entry timer."""
+        try:
+            from .scanner import RegimeGatedScanner, ScannerConfig, create_scanner_from_config
+            from .entry import RegimeAwareEntryTimer, EntryConfig, create_entry_timer_from_config
+            from data.symbols import SymbolUniverse, SymbolInfo
+            from data.binance import BinanceClient
+            from .config import EngineConfig
+
+            # Create Binance client for scanner
+            self.binance_client = BinanceClient(
+                api_key="",
+                api_secret="",
+                testnet=(self.mode != EngineMode.LIVE)
+            )
+
+            # Create symbol universe
+            self.symbol_universe = SymbolUniverse(self.binance_client)
+            await self.symbol_universe.load_markets()
+
+            # If symbols is ["*"], auto-discover top symbols
+            if self.config.symbols == ["*"]:
+                discovered = await self.symbol_universe.discover_symbols(
+                    min_volume_usd=50_000_000,
+                    max_symbols=50
+                )
+                self.config.symbols = discovered
+                logger.info(f"Auto-discovered {len(discovered)} symbols: {discovered}")
+
+            # Register symbols with data manager
+            for symbol in self.config.symbols:
+                self.data_manager.subscribe(symbol, self.config.timeframe)
+
+            # Create scanner config
+            self._scanner_config = ScannerConfig(
+                min_volume_usd=50_000_000,
+                max_symbols=50,
+                er_window=96,
+                er_low=0.05,
+                er_high=0.12,
+                confirm_bars=3,
+                ema_fast=20,
+                ema_slow=50,
+                primary_timeframe=self.config.timeframe,
+                lookback_bars=self.config.lookback_bars
+            )
+
+            # Create scanner
+            self.scanner = RegimeGatedScanner(
+                client=self.binance_client,
+                universe=self.symbol_universe,
+                config=self._scanner_config
+            )
+
+            # Create entry config
+            self._entry_config = EntryConfig(
+                max_leverage=10,  # Locked at 10x per user constraint
+                default_leverage=10,
+                max_risk_per_trade=0.01,
+                order_expiry_hours=4
+            )
+
+            # Create entry timer (risk manager is None for paper/backtest)
+            self.entry_timer = RegimeAwareEntryTimer(
+                scanner=self.scanner,
+                universe=self.symbol_universe,
+                client=self.binance_client,
+                config=self._entry_config,
+                risk_manager=self.risk_manager
+            )
+
+            # Set up fill callback to execute orders
+            self.entry_timer.add_fill_callback(self._on_entry_filled)
+
+            logger.info("Scanner and Entry Timer initialized")
+
+        except Exception as e:
+            logger.error(f"Failed to initialize scanner and entry timer: {e}")
+            # Don't raise - engine can run without scanner in basic mode
 
     def add_strategy(self, strategy: Any, config: Dict):
         """Add a strategy to the engine."""
@@ -274,6 +403,7 @@ class TradingEngine:
             self._report_task = asyncio.create_task(self._report_loop())
             self._snapshot_task = asyncio.create_task(self._snapshot_loop())
             self._state_save_task = asyncio.create_task(self._state_save_loop())
+            self._scan_task = asyncio.create_task(self._scan_loop())
 
             logger.info(f"Engine started in {self.mode.value} mode")
 
@@ -302,7 +432,7 @@ class TradingEngine:
         self._notify_state_change()
 
         # Cancel background tasks
-        for task in [self._main_task, self._report_task, self._snapshot_task, self._state_save_task]:
+        for task in [self._main_task, self._report_task, self._snapshot_task, self._state_save_task, self._scan_task]:
             if task:
                 task.cancel()
                 try:
@@ -409,6 +539,20 @@ class TradingEngine:
                         message=f"{v.get('symbol', 'Portfolio')}: {v}",
                         metadata=v
                     )
+
+        # Check for filled entry orders from scanner/entry timer
+        if self.entry_timer:
+            try:
+                prices = {
+                    "close": float(bar.close),
+                    "high": float(bar.high),
+                    "low": float(bar.low)
+                }
+                filled = self.entry_timer.check_fills(symbol, prices["close"], prices["high"], prices["low"])
+                for order in filled:
+                    logger.info(f"Entry order filled via check_fills: {order.id} {symbol}")
+            except Exception as e:
+                logger.error(f"Error checking entry fills for {symbol}: {e}")
 
         # Run strategies for this symbol
         for strategy_name, strategy in self.strategies.items():
@@ -566,6 +710,51 @@ class TradingEngine:
                 break
             except Exception as e:
                 logger.error(f"State save loop error: {e}")
+
+    async def _scan_loop(self):
+        """Periodic scanner loop - scans for new setups and processes entries."""
+        # Initial delay before first scan
+        await asyncio.sleep(30)
+
+        while self.state in (EngineState.RUNNING, EngineState.PAUSED):
+            try:
+                # Check if scanner is initialized
+                if not self.scanner or not self.entry_timer:
+                    await asyncio.sleep(60)
+                    continue
+
+                # Check if enough time has passed since last scan
+                if self.last_scan_time:
+                    from datetime import timedelta
+                    time_since_scan = datetime.now(timezone.utc) - self.last_scan_time
+                    # Scan every 15 minutes (configurable)
+                    if time_since_scan < timedelta(minutes=15):
+                        await asyncio.sleep(30)
+                        continue
+
+                logger.info("Running regime-gated scan...")
+                equity = self.portfolio_manager.get_total_equity()
+
+                # Scan all symbols for setups
+                setups = self.scanner.scan_all()
+
+                if setups:
+                    logger.info(f"Found {len(setups)} setups from scanner")
+                    # Process setups into entry orders
+                    orders = self.entry_timer.process_setups(setups, float(equity))
+                    logger.info(f"Created {len(orders)} entry orders")
+                else:
+                    logger.info("No setups found in this scan")
+
+                self.last_scan_time = datetime.now(timezone.utc)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Scan loop error: {e}")
+
+            # Sleep before next scan
+            await asyncio.sleep(60)
 
     async def _generate_report(self):
         """Generate and log performance report."""

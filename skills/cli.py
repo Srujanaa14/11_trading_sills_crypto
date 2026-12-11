@@ -48,10 +48,10 @@ class TradingBotCLI:
             help="Run the trading bot",
             callback=self._cmd_run,
             options=[
-                {"name": "--mode", "type": click.Choice(["live", "paper", "backtest"]), "default": "paper", "help": "Trading mode"},
-                {"name": "--config", "type": str, "help": "Config file path"},
-                {"name": "--symbols", "type": str, "help": "Comma-separated symbols"},
-                {"name": "--capital", "type": float, "help": "Initial capital"},
+                {"names": ["--mode"], "type": click.Choice(["live", "paper", "backtest"]), "default": "paper", "help": "Trading mode"},
+                {"names": ["--config"], "type": str, "help": "Config file path"},
+                {"names": ["--symbols"], "type": str, "help": "Comma-separated symbols"},
+                {"names": ["--capital"], "type": float, "help": "Initial capital"},
             ]
         ))
 
@@ -90,7 +90,8 @@ class TradingBotCLI:
         self.add_command(CLICommand(
             name="balance",
             help="Show account balance",
-            callback=self._cmd_balance
+            callback=self._cmd_balance,
+            options=[]
         ))
 
         # Performance command
@@ -130,7 +131,8 @@ class TradingBotCLI:
         self.add_command(CLICommand(
             name="risk",
             help="Show risk metrics and limits",
-            callback=self._cmd_risk
+            callback=self._cmd_risk,
+            options=[]
         ))
 
         # Config command
@@ -179,6 +181,20 @@ class TradingBotCLI:
             callback=self._cmd_health
         ))
 
+        # Scan command
+        self.add_command(CLICommand(
+            name="scan",
+            help="Run regime-gated scanner manually",
+            callback=self._cmd_scan,
+            options=[
+                {"names": ["--symbols", "-s"], "type": str, "help": "Comma-separated symbols to scan (default: all)"},
+                {"names": ["--min-quality", "-q"], "type": click.Choice(["LOW", "MEDIUM", "HIGH"]), "default": "MEDIUM", "help": "Minimum setup quality"},
+                {"names": ["--top", "-t"], "type": int, "default": 20, "help": "Show top N setups"},
+                {"names": ["--regime", "-r"], "type": click.Choice(["RANGE", "TREND_UP", "TREND_DOWN", "NEUTRAL"]), "help": "Filter by regime"},
+                {"names": ["--type", "--setup-type"], "type": click.Choice(["GRID_RANGE", "TREND_BREAKOUT", "TREND_PULLBACK", "OVERSOLD_BOUNCE", "FLAG_CONTINUATION"]), "help": "Filter by setup type"},
+            ]
+        ))
+
         # Stop command
         self.add_command(CLICommand(
             name="stop",
@@ -199,13 +215,15 @@ class TradingBotCLI:
 
         # Add options
         for opt in cmd.options:
-            names = opt.pop("names", [opt.pop("name")])
-            click_callback = click.option(*names, **opt)(click_callback)
+            names = opt.get("names", [opt.get("name")])
+            opt_copy = {k: v for k, v in opt.items() if k != "names" and k != "name"}
+            click_callback = click.option(*names, **opt_copy)(click_callback)
 
         # Add arguments
         for arg in cmd.arguments:
-            names = arg.pop("names", [arg.pop("name")])
-            click_callback = click.argument(*names, **arg)(click_callback)
+            names = arg.get("names", [arg.get("name")])
+            arg_copy = {k: v for k, v in arg.items() if k != "names" and k != "name"}
+            click_callback = click.argument(*names, **arg_copy)(click_callback)
 
         return click_callback
 
@@ -577,6 +595,87 @@ class TradingBotCLI:
             click.echo(f"CPU: {m['cpu_percent']:.1f}%")
             click.echo(f"Memory: {m['memory_percent']:.1f}%")
             click.echo(f"Disk: {m['disk_percent']:.1f}%")
+
+    async def _cmd_scan(self, symbols: str, min_quality: str, top: int, regime: str, type: str):
+        """Run regime-gated scanner manually."""
+        if not self.engine:
+            click.echo("Engine not initialized. Run the bot first or initialize engine.")
+            return
+
+        if not self.engine.scanner:
+            click.echo("Scanner not initialized. Make sure engine is fully started.")
+            return
+
+        try:
+            # Parse symbols
+            target_symbols = None
+            if symbols:
+                target_symbols = [s.strip() for s in symbols.split(",")]
+
+            click.echo("Running regime-gated scan...")
+
+            # Run scan
+            setups = self.engine.scanner.scan_all(symbols=target_symbols)
+
+            if not setups:
+                click.echo("No setups found.")
+                return
+
+            # Filter by quality
+            from skills.scanner import SetupQuality
+            quality_map = {"LOW": SetupQuality.LOW, "MEDIUM": SetupQuality.MEDIUM, "HIGH": SetupQuality.HIGH}
+            min_q = quality_map.get(min_quality, SetupQuality.MEDIUM)
+            quality_order = {SetupQuality.HIGH: 3, SetupQuality.MEDIUM: 2, SetupQuality.LOW: 1}
+            setups = [s for s in setups if quality_order[s.quality] >= quality_order[min_q]]
+
+            # Filter by regime
+            if regime:
+                from data.regime import Regime
+                reg = getattr(Regime, regime, None)
+                if reg:
+                    setups = [s for s in setups if s.regime == reg]
+
+            # Filter by setup type
+            if type:
+                from skills.scanner import SetupType
+                st = getattr(SetupType, type, None)
+                if st:
+                    setups = [s for s in setups if s.setup_type == st]
+
+            # Sort and limit
+            setups.sort(key=lambda s: (quality_order[s.quality], s.risk_reward), reverse=True)
+            setups = setups[:top]
+
+            # Display results
+            click.echo(f"\n=== Scan Results ({len(setups)} setups) ===")
+            click.echo(f"{'Symbol':<12} {'Type':<20} {'Quality':<8} {'Regime':<12} {'Dir':<6} {'Entry':>10} {'SL':>10} {'TP1':>10} {'TP2':>10} {'RR':>6}")
+            click.echo("-" * 120)
+
+            for s in setups:
+                dir_str = "LONG" if s.direction == 1 else ("SHORT" if s.direction == -1 else "NEUT")
+                click.echo(f"{s.symbol:<12} {s.setup_type.value:<20} {s.quality.name:<8} {s.regime.name_str:<12} {dir_str:<6} {s.entry_price:>10.4f} {s.stop_loss:>10.4f} {s.take_profit_1:>10.4f} {s.take_profit_2:>10.4f} {s.risk_reward:>6.2f}")
+
+            # Show summary
+            summary = self.engine.scanner.get_summary()
+            click.echo(f"\n=== Scan Summary ===")
+            click.echo(f"Total setups found: {summary['total']}")
+            click.echo(f"By regime: {summary['by_regime']}")
+            click.echo(f"By type: {summary['by_type']}")
+            click.echo(f"By quality: {summary['by_quality']}")
+
+            # If entry timer exists, show pending orders
+            if self.engine.entry_timer:
+                stats = self.engine.entry_timer.get_stats()
+                click.echo(f"\n=== Entry Timer Stats ===")
+                click.echo(f"Pending orders: {stats['pending_orders']}")
+                click.echo(f"Filled orders: {stats['filled_orders']}")
+                click.echo(f"By signal: {stats['by_signal']}")
+                click.echo(f"Symbols with orders: {stats['symbols_with_orders']}")
+
+        except Exception as e:
+            click.echo(f"Scan error: {e}", err=True)
+            import traceback
+            traceback.print_exc()
 
     async def _cmd_stop(self):
         """Stop the trading bot."""
