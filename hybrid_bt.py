@@ -86,10 +86,15 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
               grid_cooldown=24, max_age=72, drift_frac=0.4,
               sweep=0.1, run_min=1.0, pull=0.35, sl_atr=1.3, tp2_R=3.0,
               setup_expiry=24, trend_cooldown=12, time_stop=120, early_exit=True,
-              er_lo=0.08, er_hi=0.12, adx_threshold=25.0):
+              er_lo=0.08, er_hi=0.12, adx_threshold=25.0,
+              confirmed_retest=False, volume_confirm=False, volume_mult=1.5):
     o = df["open"].values; hh = df["high"].values; ll = df["low"].values; cc = df["close"].values
     atr = df["atr"].values; ema = df["ema"].values; pdh = df["pdh"].values; pdl = df["pdl"].values
     adx = df["adx"].values if "adx" in df.columns else np.full(len(cc), np.nan)
+    if volume_confirm and "volume" not in df.columns:
+        raise ValueError("Volume confirmation requires real volume data")
+    volume = df["volume"].values if volume_confirm else None
+    volume_avg = df["volume"].shift(1).rolling(20).mean().values if volume_confirm else None
     reg = regime_series(df, er_lo, er_hi)
     n_bars = len(cc)
     warm = 150
@@ -164,6 +169,17 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
     # ---------------------------------------------------------------- main loop
     for i in range(warm, n_bars):
         op, hi, lo, cl = o[i], hh[i], ll[i], cc[i]
+        if confirmed_retest and setup is not None and setup.get("confirmed_i") == i - 1 and tpos is None:
+            side = setup["side"]
+            fp = op * (1 + side * slip)
+            R = side * (fp - setup["sl"])
+            if R > 0 and cash > 0 and fp > 0:
+                qty = min(trend_risk * cash / R, cash * lev * util / fp)
+                tpos = dict(side=side, entry=fp, qty=qty, qty0=qty, sl=setup["sl"], R=R,
+                            tp1=fp + side * R, tp2=fp + side * tp2_R * R, tp1_done=False, open_i=i)
+                fee("trend", taker * fp * qty)
+                st["trend_trades"] += 1
+            setup = None
         phases = ("low", "high") if cl >= op else ("high", "low")
         for ph in phases:
             # ---------------- grid
@@ -192,7 +208,7 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
                                 fee("grid", maker * L["tp"] * L["qty"])
                                 L["st"] = 0; st["grid_rt"] += 1
             # ---------------- trend: pending entry
-            if setup is not None and setup["armed"] and tpos is None:
+            if setup is not None and setup["armed"] and tpos is None and not confirmed_retest:
                 s_ = setup["side"]
                 touched = (ph == "low" and s_ == 1 and lo <= setup["entry"]) or \
                           (ph == "high" and s_ == -1 and hi >= setup["entry"])
@@ -307,6 +323,10 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
                         setup = None
                     if setup is None:
                         broke = (s_ == 1 and hi > lvl + sweep * a) or (s_ == -1 and lo < lvl - sweep * a)
+                        if confirmed_retest:
+                            broke = broke and s_ * (cl - lvl) > 0
+                        if volume_confirm:
+                            broke = broke and np.isfinite(volume_avg[i]) and volume_avg[i] > 0 and volume[i] >= volume_mult * volume_avg[i]
                         if broke:
                             setup = dict(side=s_, level=lvl, ext=hi if s_ == 1 else lo, born=i, armed=False)
                     if setup is not None:
@@ -315,6 +335,7 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
                               (s_ == -1 and setup["ext"] <= setup["level"] - run_min * a)
                         if ran and not setup["armed"]:
                             setup["armed"] = True
+                            setup["armed_i"] = i
                             setup["entry"] = setup["level"] + s_ * pull * a
                             setup["sl"] = setup["level"] - s_ * sl_atr * a
                         invalid = (s_ == 1 and cl < setup["level"] - sl_atr * a) or \
@@ -322,6 +343,13 @@ def backtest2(df, cap=10000.0, lev=10.0, util=0.5, grid_risk=0.005, trend_risk=0
                         if invalid or i - setup["born"] > setup_expiry:
                             setup = None
                             tcool = i + 2
+                        elif confirmed_retest and setup["armed"] and i > setup["armed_i"]:
+                            touched = lo <= setup["entry"] if s_ == 1 else hi >= setup["entry"]
+                            confirmed = s_ * (cl - setup["entry"]) > 0 and s_ * (cl - op) > 0
+                            if touched and confirmed and i < n_bars - 1:
+                                # Schedule next-bar market entry; never fill on the confirmation candle.
+                                setup["confirmed_i"] = i
+                                setup["sl"] = min(lo, setup["level"]) - 0.2 * a if s_ == 1 else max(hi, setup["level"]) + 0.2 * a
 
     # close anything left at last close
     if grid is not None and not st["liq"]:
