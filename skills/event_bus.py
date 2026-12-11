@@ -71,6 +71,29 @@ class EventBus:
         """Optional async hook called for every published event (e.g., write to DB/Redis)."""
         self._persist_hook = hook
 
+    def publish_fire_and_forget(self, event: Event) -> bool:
+        """
+        Synchronous, non-blocking publish for steady hosting contexts or
+        sync callbacks that cannot await.
+
+        Queues directly (the background dispatch loop delivers to handlers),
+        so engine code never has to await or schedule a coroutine that might
+        run outside the host's loop. Returns False if the bus is stopped or
+        the queue is full.
+        """
+        if not self._running:
+            logger.warning("EventBus not running, dropping event %s", event.event_type.value)
+            self._stats["dropped"] += 1
+            return False
+        try:
+            self._queue.put_nowait(event)
+            self._stats["published"] += 1
+            return True
+        except asyncio.QueueFull:
+            logger.error("EventBus queue full, dropping event %s", event.event_type.value)
+            self._stats["dropped"] += 1
+            return False
+
     def subscribe(
         self,
         event_type: EventType,

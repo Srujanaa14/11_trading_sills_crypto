@@ -4,12 +4,13 @@ Adapted from day-trader-skill's trader-entry.
 Handles grid entries (RANGE) and trend pullback entries (TREND).
 """
 import logging
-from typing import List, Dict, Optional, Any, Tuple
+from typing import List, Dict, Optional, Any, Tuple, Callable, Awaitable
 from dataclasses import dataclass, field
 from enum import Enum
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import asyncio
 
 from data.regime import Regime, RegimeDetector
 from data.symbols import SymbolInfo
@@ -546,18 +547,33 @@ class RegimeAwareEntryTimer:
         return count
 
     def _trigger_fill(self, order: EntryOrder):
-        """Trigger fill callbacks."""
+        """Trigger fill callbacks, scheduling async ones on the running loop."""
         for cb in self._fill_callbacks:
             try:
-                cb(order)
+                result = cb(order)
+                if asyncio.iscoroutine(result):
+                    try:
+                        asyncio.get_running_loop().create_task(result)
+                    except RuntimeError:
+                        # No running loop here (sync/test context): close the
+                        # coroutine so the caller at least sees the failure
+                        # than silently dropping the fill.
+                        result.close()
+                        raise
             except Exception as e:
                 logger.error(f"Fill callback error: {e}")
 
     def _trigger_reject(self, order: EntryOrder, reason: str):
-        """Trigger reject callbacks."""
+        """Trigger reject callbacks, scheduling async ones on the running loop."""
         for cb in self._reject_callbacks:
             try:
-                cb(order, reason)
+                result = cb(order, reason)
+                if asyncio.iscoroutine(result):
+                    try:
+                        asyncio.get_running_loop().create_task(result)
+                    except RuntimeError:
+                        result.close()
+                        raise
             except Exception as e:
                 logger.error(f"Reject callback error: {e}")
 
