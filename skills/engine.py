@@ -388,8 +388,15 @@ class TradingEngine:
                 testnet=(self.mode != EngineMode.LIVE)
             )
 
-            # Create symbol universe
-            self.symbol_universe = SymbolUniverse(self.binance_client)
+            # Create symbol universe (requires config dict)
+            universe_config = {
+                "universe": {
+                    "quote_asset": "USDT",
+                    "min_volume_24h": 50_000_000,
+                    "max_symbols": 50
+                }
+            }
+            self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
             await self.symbol_universe.load_markets()
 
             # If symbols is ["*"], auto-discover top symbols using refresh()
@@ -789,6 +796,22 @@ class TradingEngine:
                 event = OrderEvent(order=order, event_type=EventType.ORDER_FILLED, source="execution_engine", correlation_id=correlation_id)
                 self._publish_event(event)
 
+                # Register the live position so its close (via
+                # _on_position_closed) can be threaded back onto the same
+                # trade context with the identical correlation_id.
+                from .position_manager import PositionSide
+                self.position_manager.open_position(
+                    symbol=signal.symbol,
+                    side=PositionSide.LONG if is_buy else PositionSide.SHORT,
+                    size=result.filled_quantity,
+                    entry_price=result.avg_fill_price,
+                    strategy=signal.strategy,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    trailing_stop=signal.trailing_stop,
+                    metadata={"correlation_id": correlation_id},
+                )
+
                 # Also publish PositionOpenedEvent
                 position_event = PositionEvent(
                     symbol=signal.symbol,
@@ -810,7 +833,13 @@ class TradingEngine:
                 message=f"{signal.action.value} {result.filled_quantity} @ {result.avg_fill_price}",
                 symbol=signal.symbol,
                 strategy=signal.strategy,
-                metadata=result.to_dict()
+                metadata={
+                    "order_id": result.order_id,
+                    "success": result.success,
+                    "filled_quantity": str(result.filled_quantity),
+                    "avg_fill_price": str(result.avg_fill_price),
+                    "fees": str(result.fees),
+                }
             )
         else:
             # Publish OrderEvent for rejected/failed order
@@ -857,6 +886,7 @@ class TradingEngine:
 
         # Publish PositionClosedEvent (Phase 2 lifecycle)
         if self.event_bus:
+            correlation_id = (position.metadata or {}).get("correlation_id")
             self._publish_event(PositionEvent(
                 symbol=position.symbol,
                 event_type=EventType.POSITION_CLOSED,
@@ -868,6 +898,7 @@ class TradingEngine:
                 realized_pnl=position.realized_pnl,
                 reason=position.exit_reason or "closed",
                 source="position_manager",
+                correlation_id=correlation_id,
             ))
 
         # Update portfolio

@@ -94,6 +94,20 @@ class ExecutionResult:
     slices: List[Dict]
     error: Optional[str] = None
 
+    def to_dict(self) -> Dict:
+        return {
+            "success": self.success,
+            "order_id": self.order_id,
+            "filled_quantity": str(self.filled_quantity),
+            "avg_fill_price": str(self.avg_fill_price),
+            "slippage_bps": str(self.slippage_bps),
+            "fees": str(self.fees),
+            "market_impact_bps": str(self.market_impact_bps),
+            "execution_time_sec": self.execution_time_sec,
+            "slices": self.slices,
+            "error": self.error,
+        }
+
 
 class ExecutionEngine:
     """
