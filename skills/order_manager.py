@@ -70,6 +70,9 @@ class Order:
     reduce_only: bool = False
     post_only: bool = False
 
+    # Leverage (for futures)
+    leverage: int = 10  # Locked at 10x per user constraint
+
     # Execution tracking
     filled_quantity: Decimal = Decimal("0")
     avg_fill_price: Optional[Decimal] = None
@@ -101,6 +104,7 @@ class Order:
             "time_in_force": self.time_in_force.value,
             "reduce_only": self.reduce_only,
             "post_only": self.post_only,
+            "leverage": self.leverage,
             "filled_quantity": str(self.filled_quantity),
             "avg_fill_price": str(self.avg_fill_price) if self.avg_fill_price else None,
             "fees": str(self.fees),
@@ -128,7 +132,8 @@ class Order:
             status=OrderStatus(data["status"]),
             time_in_force=TimeInForce(data.get("time_in_force", "gtc")),
             reduce_only=data.get("reduce_only", False),
-            post_only=data.get("post_only", False)
+            post_only=data.get("post_only", False),
+            leverage=data.get("leverage", 10)
         )
         order.filled_quantity = Decimal(data.get("filled_quantity", "0"))
         order.avg_fill_price = Decimal(data["avg_fill_price"]) if data.get("avg_fill_price") else None
@@ -227,7 +232,8 @@ class OrderManager:
         reduce_only: bool = False,
         post_only: bool = False,
         client_order_id: Optional[str] = None,
-        metadata: Optional[Dict] = None
+        metadata: Optional[Dict] = None,
+        leverage: int = 10  # Locked at 10x
     ) -> Order:
         """Create a new order (not submitted yet)."""
         order = Order(
@@ -243,7 +249,8 @@ class OrderManager:
             reduce_only=reduce_only,
             post_only=post_only,
             client_order_id=client_order_id or f"ord_{uuid.uuid4().hex[:12]}",
-            metadata=metadata or {}
+            metadata=metadata or {},
+            leverage=leverage
         )
 
         self.orders[order.client_order_id] = order

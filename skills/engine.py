@@ -11,9 +11,10 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import signal
 
-from .strategy_base import Signal, SignalAction
-from .scanner import RegimeGatedScanner, ScannerConfig, TradeSetup, SetupType
-from .entry import RegimeAwareEntryTimer, EntryConfig, EntryOrder, EntrySignal
+from .strategy_base import Signal, SignalAction, SignalStrength
+from .scanner import RegimeGatedScanner, ScannerConfig, TradeSetup, SetupType, SetupQuality
+from .entry import RegimeAwareEntryTimer, EntryConfig, EntryOrder, EntrySignal, EntryStatus
+from .risk import RiskAction  # For centralized risk gate
 from data.binance import BinanceClient
 from data.symbols import SymbolUniverse
 
@@ -175,8 +176,34 @@ class TradingEngine:
         await self.broker.connect()
 
         # Risk Manager
-        # Risk manager (paper mode: minimal, no live client/universe)
-        self.risk_manager = None
+        from .risk import FuturesRiskManager, RiskLimits, create_risk_manager_from_config
+
+        if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
+            # For paper/backtest, create a minimal risk manager with mock client/universe
+            # We'll use the binance_client and symbol_universe if available
+            self.risk_manager = FuturesRiskManager(
+                client=self.binance_client,
+                universe=self.symbol_universe,
+                budget_manager=self.portfolio_manager,
+                config=RiskLimits(
+                    max_position_pct=float(self.config.max_position_size_pct),
+                    max_leverage=10,  # Locked at 10x
+                    default_leverage=10,
+                    min_leverage=1,
+                    max_portfolio_risk_pct=0.06,
+                    max_correlated_risk_pct=0.03,
+                    max_single_symbol_pct=0.05,
+                    max_daily_drawdown_pct=0.03,
+                    max_weekly_drawdown_pct=0.05,
+                    max_total_drawdown_pct=0.20,
+                    max_open_positions=10,
+                    min_time_between_trades_sec=60,
+                    cooldown_after_loss_sec=300
+                )
+            )
+        else:
+            # Live mode - would use config-based factory
+            raise NotImplementedError("Live trading not yet implemented")
 
         # Position Manager
         self.position_manager = PositionManager()
@@ -232,9 +259,8 @@ class TradingEngine:
         try:
             logger.info(f"Entry filled: {entry_order.id} {entry_order.symbol} {entry_order.direction} @ {entry_order.filled_price}")
 
-            # Create signal for execution
-            from .data_manager import Signal, SignalAction
-            action = SignalAction.BUY if entry_order.direction == 1 else SignalAction.SELL
+            # Create signal for execution using correct SignalAction enum
+            action = SignalAction.OPEN_LONG if entry_order.direction == 1 else SignalAction.OPEN_SHORT
 
             signal = Signal(
                 symbol=entry_order.symbol,
@@ -242,6 +268,7 @@ class TradingEngine:
                 size=Decimal(str(entry_order.quantity)),
                 price=Decimal(str(entry_order.filled_price)),
                 strategy="RegimeGatedScanner",
+                strength=SignalStrength.STRONG,
                 stop_loss=Decimal(str(entry_order.stop_loss)),
                 take_profit=Decimal(str(entry_order.take_profit_1)),
                 trailing_stop=None,
@@ -253,11 +280,13 @@ class TradingEngine:
                 }
             )
 
-            # Process through normal execution pipeline
+            # Process through normal execution pipeline (await the async call)
             await self._process_signal(signal)
 
         except Exception as e:
             logger.error(f"Error processing filled entry order: {e}")
+            # Re-raise to ensure failure is visible
+            raise
 
     async def _load_historical_data(self):
         """Load historical data for all symbols."""
@@ -283,11 +312,10 @@ class TradingEngine:
     async def _initialize_scanner_and_entry(self):
         """Initialize the regime-gated scanner and entry timer."""
         try:
-            from .scanner import RegimeGatedScanner, ScannerConfig, create_scanner_from_config
-            from .entry import RegimeAwareEntryTimer, EntryConfig, create_entry_timer_from_config
-            from data.symbols import SymbolUniverse, SymbolInfo
+            from .scanner import RegimeGatedScanner, ScannerConfig
+            from .entry import RegimeAwareEntryTimer, EntryConfig
             from data.binance import BinanceClient
-            from .config import EngineConfig
+            from data.symbols import SymbolUniverse
 
             # Create Binance client for scanner
             self.binance_client = BinanceClient(
@@ -300,14 +328,17 @@ class TradingEngine:
             self.symbol_universe = SymbolUniverse(self.binance_client)
             await self.symbol_universe.load_markets()
 
-            # If symbols is ["*"], auto-discover top symbols
+            # If symbols is ["*"], auto-discover top symbols using refresh()
             if self.config.symbols == ["*"]:
-                discovered = await self.symbol_universe.discover_symbols(
-                    min_volume_usd=50_000_000,
-                    max_symbols=50
+                discovered = await asyncio.to_thread(
+                    self.symbol_universe.refresh,
+                    force=True
                 )
                 self.config.symbols = discovered
                 logger.info(f"Auto-discovered {len(discovered)} symbols: {discovered}")
+            else:
+                # Still refresh universe to ensure cache is loaded
+                await asyncio.to_thread(self.symbol_universe.refresh, force=False)
 
             # Register symbols with data manager
             for symbol in self.config.symbols:
@@ -358,7 +389,9 @@ class TradingEngine:
 
         except Exception as e:
             logger.error(f"Failed to initialize scanner and entry timer: {e}")
-            # Don't raise - engine can run without scanner in basic mode
+            # Fail fast - scanner is critical for regime-gated trading
+            if self.config.mode != EngineMode.BACKTEST:
+                raise
 
     def add_strategy(self, strategy: Any, config: Dict):
         """Add a strategy to the engine."""
@@ -572,38 +605,59 @@ class TradingEngine:
                     self.metrics["errors"] += 1
 
     async def _process_signal(self, signal: Signal):
-        """Process a trading signal."""
+        """Process a trading signal with centralized risk approval gate."""
         logger.info(f"Processing signal: {signal.action.value} {signal.symbol} ({signal.strategy})")
 
-        # Risk check
-        if signal.size:
-            allowed, reason = await self.risk_manager.check_order(
-                signal.symbol,
-                "buy" if "long" in signal.action.value else "sell",
-                signal.size,
-                signal.price or self.data_manager.get_latest_price(signal.symbol),
-                self.portfolio_manager.get_total_equity(),
-                self.position_manager.get_all_positions()
+        # Get current price if not provided
+        current_price = float(signal.price) if signal.price else self.data_manager.get_latest_price(signal.symbol)
+        if not current_price:
+            logger.warning(f"No price available for {signal.symbol}, skipping signal")
+            return
+
+        # Centralized risk check using FuturesRiskManager.check_risk (PositionRisk with ALLOW/REJECT)
+        # This is the single risk approval gate for ALL orders (strategies + scanner entries)
+        if self.risk_manager and signal.size:
+            risk_result = self.risk_manager.check_risk(
+                symbol=signal.symbol,
+                side="long" if "long" in signal.action.value.lower() else "short",
+                entry_price=current_price,
+                stop_loss=float(signal.stop_loss) if signal.stop_loss else None,
+                equity=self.portfolio_manager.get_total_equity(),
+                positions=self.position_manager.get_all_positions()
             )
-            if not allowed:
-                logger.warning(f"Signal rejected by risk: {reason}")
+
+            if risk_result.action != RiskAction.ALLOW:
+                logger.warning(f"Signal rejected by risk gate: {risk_result.reason} (action={risk_result.action.value})")
                 self.alert_manager.warning(
                     title="Signal Rejected",
-                    message=f"{signal.strategy} {signal.symbol}: {reason}"
+                    message=f"{signal.strategy} {signal.symbol}: {risk_result.reason}"
                 )
                 return
 
-        # Execute via execution engine
+            # Use risk-approved quantity and leverage
+            approved_qty = risk_result.max_quantity
+            approved_leverage = risk_result.recommended_leverage
+
+            if risk_result.warnings:
+                for w in risk_result.warnings:
+                    logger.info(f"Risk warning for {signal.symbol}: {w}")
+        else:
+            # Fallback to signal size if no risk manager
+            approved_qty = float(signal.size)
+            approved_leverage = 10
+
+        # Execute via execution engine with risk-approved params
         result = await self.execution_engine.execute_order(
             symbol=signal.symbol,
             side="buy" if "long" in signal.action.value else "sell",
-            quantity=signal.size or Decimal("0"),
+            quantity=Decimal(str(approved_qty)),
             order_type="market" if not signal.price else "limit",
             price=signal.price,
             strategy=signal.strategy,
             stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
-            trailing_stop=signal.trailing_stop
+            trailing_stop=signal.trailing_stop,
+            leverage=approved_leverage
         )
 
         if result.success:

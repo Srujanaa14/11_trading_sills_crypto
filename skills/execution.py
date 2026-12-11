@@ -679,14 +679,16 @@ class ExecutionEngine:
         symbol: str,
         side: str,
         quantity: Decimal,
-        price: Decimal
+        price: Decimal,
+        leverage: int = 10
     ) -> Dict:
         """Execute slice on live exchange."""
         order = self.order_manager.create_order(
             symbol=symbol,
             side=side,
             order_type="market",
-            quantity=quantity
+            quantity=quantity,
+            leverage=leverage
         )
         await self.order_manager.submit_order(order)
 

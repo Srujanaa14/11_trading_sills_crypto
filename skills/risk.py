@@ -602,6 +602,67 @@ class FuturesRiskManager:
             violations.append({"type": "insufficient_equity", "symbol": "Portfolio"})
         return violations
 
+    def check_risk(self, symbol: str, side: str, entry_price: float,
+                   stop_loss: Optional[float], equity: float, positions) -> PositionRisk:
+        """
+        Simplified risk check for engine integration.
+        Returns PositionRisk with action (ALLOW/REJECT), max_quantity, recommended_leverage.
+        """
+        # Determine direction from side
+        direction = 1 if side.lower() == "long" else -1
+
+        # Default ATR if not available (1% of entry price)
+        atr = (entry_price - stop_loss) if stop_loss else entry_price * 0.01
+
+        effective_sl = stop_loss or (entry_price * (0.98 if direction > 0 else 1.02))
+
+        # Paper/backtest (no live universe): size directly from the risk limits.
+        # assess_position() needs live SymbolInfo + account margins, and the
+        # engine creates this manager before the universe is loaded.
+        if self.universe is None or self.client is None:
+            if equity <= 0:
+                return PositionRisk(symbol=symbol, action=RiskAction.REJECT,
+                                    max_quantity=0, recommended_leverage=10, risk_pct=0,
+                                    margin_required=0, reason="Insufficient equity")
+            r = abs(entry_price - effective_sl)
+            if r <= 0:
+                return PositionRisk(symbol=symbol, action=RiskAction.REJECT,
+                                    max_quantity=0, recommended_leverage=10, risk_pct=0,
+                                    margin_required=0, reason="Invalid stop loss (R=0)")
+            qty = equity * self.config.max_position_pct / r
+            notional = qty * entry_price
+            max_notional = equity * self.config.max_single_symbol_pct
+            if notional > max_notional:
+                qty = max_notional / entry_price
+                notional = max_notional
+            leverage = min(10, self.config.max_leverage)  # locked at 10x
+            return PositionRisk(
+                symbol=symbol, action=RiskAction.ALLOW, max_quantity=qty,
+                recommended_leverage=leverage,
+                risk_pct=(qty * r) / equity if equity > 0 else 0,
+                margin_required=notional / leverage,
+                reason="Position approved (paper risk check)",
+            )
+
+        # Default regime (would need regime detector in production)
+        from data.regime import Regime
+        regime = Regime.NEUTRAL
+
+        # Create a mock EntrySignal for the assessment
+        from skills.entry import EntrySignal
+        mock_signal = EntrySignal.BREAKOUT
+
+        return self.assess_position(
+            symbol=symbol,
+            entry_price=entry_price,
+            stop_loss=effective_sl,
+            direction=direction,
+            signal=mock_signal,
+            regime=regime,
+            atr=atr,
+            equity=equity
+        )
+
     def check_order(self, symbol: str, side: str, size: float, price: float,
                     equity: float, positions):
         """Legacy: return (allowed, reason) for a prospective order."""
