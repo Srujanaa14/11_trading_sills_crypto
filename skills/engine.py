@@ -388,16 +388,16 @@ class TradingEngine:
                 testnet=(self.mode != EngineMode.LIVE)
             )
 
-            # Create symbol universe (requires config dict)
+            # Create symbol universe (requires config dict; key names must
+            # match what SymbolUniverse.refresh() reads)
             universe_config = {
                 "universe": {
-                    "quote_asset": "USDT",
-                    "min_volume_24h": 50_000_000,
-                    "max_symbols": 50
+                    "quote": "USDT",
+                    "min_24h_volume_usd": 50_000_000,
+                    "max_pairs": 50
                 }
             }
             self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
-            await self.symbol_universe.load_markets()
 
             # If symbols is ["*"], auto-discover top symbols using refresh()
             if self.config.symbols == ["*"]:
@@ -412,8 +412,28 @@ class TradingEngine:
                 await asyncio.to_thread(self.symbol_universe.refresh, force=False)
 
             # Register symbols with data manager
-            for symbol in self.config.symbols:
-                self.data_manager.subscribe(symbol, self.config.timeframe)
+            if self.data_manager is not None and self.config.symbols:
+                try:
+                    from .data_manager import DataSubscription, DataFrequency
+                    freq_map = {
+                        "1m": DataFrequency.MINUTE_1,
+                        "5m": DataFrequency.MINUTE_5,
+                        "15m": DataFrequency.MINUTE_15,
+                        "1h": DataFrequency.HOUR_1,
+                        "4h": DataFrequency.HOUR_4,
+                        "1d": DataFrequency.DAY_1,
+                    }
+                    freq = freq_map.get(self.config.timeframe, DataFrequency.HOUR_1)
+                    subscription = DataSubscription(
+                        symbols=list(self.config.symbols),
+                        frequencies=[freq],
+                        data_types=["ohlcv"],
+                    )
+                    result = self.data_manager.subscribe(subscription)
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception as e:
+                    logger.warning(f"DataManager subscribe skipped: {e}")
 
             # Create scanner config
             self._scanner_config = ScannerConfig(
