@@ -109,6 +109,35 @@ from .strategy_base import (
     create_strategy
 )
 
+from .events import (
+    Event,
+    EventType,
+    SetupDetectedEvent,
+    RegimeChangedEvent,
+    EntryOrderCreatedEvent,
+    EntryFilledEvent,
+    EntryTerminatedEvent,
+    SignalGeneratedEvent,
+    RiskDecisionEvent,
+    OrderEvent,
+    PositionEvent,
+    EVENT_CLASSES
+)
+
+from .event_bus import (
+    EventBus,
+    Subscription,
+    create_trading_bus
+)
+
+from .trade_state import (
+    TradeState,
+    TradeContext,
+    TradeStateMachine,
+    InvalidTransitionError,
+    TERMINAL_STATES
+)
+
 from .data_manager import (
     DataManager,
     DataProvider,
@@ -303,6 +332,32 @@ __all__ = [
     "MarketData",
     "IndicatorMixin",
     "create_strategy",
+
+    # Events (Phase 2)
+    "Event",
+    "EventType",
+    "SetupDetectedEvent",
+    "RegimeChangedEvent",
+    "EntryOrderCreatedEvent",
+    "EntryFilledEvent",
+    "EntryTerminatedEvent",
+    "SignalGeneratedEvent",
+    "RiskDecisionEvent",
+    "OrderEvent",
+    "PositionEvent",
+    "EVENT_CLASSES",
+
+    # Event Bus (Phase 2)
+    "EventBus",
+    "Subscription",
+    "create_trading_bus",
+
+    # Trade State Machine (Phase 2)
+    "TradeState",
+    "TradeContext",
+    "TradeStateMachine",
+    "InvalidTransitionError",
+    "TERMINAL_STATES",
 
     # Data Manager
     "DataManager",

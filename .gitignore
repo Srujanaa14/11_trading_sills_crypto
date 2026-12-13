@@ -1,3 +1,8 @@
+# Secrets — never commit API keys (use env vars ALGOBOT_BROKER_API_KEY/SECRET)
+config.yaml
+.env
+*.pem
+
 # Python
 __pycache__/
 *.py[cod]

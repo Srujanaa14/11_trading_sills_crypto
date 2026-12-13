@@ -11,7 +11,19 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import signal
 
-from .strategy_base import Signal, SignalAction
+from .strategy_base import Signal, SignalAction, SignalStrength
+from .scanner import RegimeGatedScanner, ScannerConfig, TradeSetup, SetupType, SetupQuality
+from .entry import RegimeAwareEntryTimer, EntryConfig, EntryOrder, EntrySignal, EntryStatus
+from .risk import RiskAction  # For centralized risk gate
+from .events import (
+    EventType, SetupDetectedEvent, EntryOrderCreatedEvent, EntryFilledEvent,
+    EntryTerminatedEvent, SignalGeneratedEvent, RiskDecisionEvent,
+    OrderEvent, PositionEvent, RegimeChangedEvent
+)
+from .event_bus import EventBus
+from .trade_state import TradeStateMachine
+from data.binance import BinanceClient
+from data.symbols import SymbolUniverse
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +104,14 @@ class TradingEngine:
         self.alert_manager = None
         self.reporting_engine = None
 
+        # Scanner and Entry components
+        self.scanner: Optional[RegimeGatedScanner] = None
+        self.entry_timer: Optional[RegimeAwareEntryTimer] = None
+        self.symbol_universe: Optional[SymbolUniverse] = None
+        self.binance_client: Optional[BinanceClient] = None
+        self._scanner_config: Optional[ScannerConfig] = None
+        self._entry_config: Optional[EntryConfig] = None
+
         # Strategies
         self.strategies: Dict[str, Any] = {}
         self.strategy_configs: Dict[str, Any] = {}
@@ -101,18 +121,24 @@ class TradingEngine:
         self.last_report_time: Optional[datetime] = None
         self.last_snapshot_time: Optional[datetime] = None
         self.last_state_save: Optional[datetime] = None
+        self.last_scan_time: Optional[datetime] = None
 
         # Tasks
         self._main_task: Optional[asyncio.Task] = None
         self._report_task: Optional[asyncio.Task] = None
         self._snapshot_task: Optional[asyncio.Task] = None
         self._state_save_task: Optional[asyncio.Task] = None
+        self._scan_task: Optional[asyncio.Task] = None
 
         # Callbacks
         self.on_state_change: Optional[Callable] = None
         self.on_error: Optional[Callable] = None
         self.on_trade: Optional[Callable] = None
         self.on_position_change: Optional[Callable] = None
+
+        # Phase 2: Event Bus and Trade State Machine
+        self.event_bus: Optional[EventBus] = None
+        self.trade_state_machine: Optional[TradeStateMachine] = None
 
         # Metrics
         self.metrics = {
@@ -161,8 +187,34 @@ class TradingEngine:
         await self.broker.connect()
 
         # Risk Manager
-        # Risk manager (paper mode: minimal, no live client/universe)
-        self.risk_manager = None
+        from .risk import FuturesRiskManager, RiskLimits, create_risk_manager_from_config
+
+        if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
+            # For paper/backtest, create a minimal risk manager with mock client/universe
+            # We'll use the binance_client and symbol_universe if available
+            self.risk_manager = FuturesRiskManager(
+                client=self.binance_client,
+                universe=self.symbol_universe,
+                budget_manager=self.portfolio_manager,
+                config=RiskLimits(
+                    max_position_pct=float(self.config.max_position_size_pct),
+                    max_leverage=10,  # Locked at 10x
+                    default_leverage=10,
+                    min_leverage=1,
+                    max_portfolio_risk_pct=0.06,
+                    max_correlated_risk_pct=0.03,
+                    max_single_symbol_pct=0.05,
+                    max_daily_drawdown_pct=0.03,
+                    max_weekly_drawdown_pct=0.05,
+                    max_total_drawdown_pct=0.20,
+                    max_open_positions=10,
+                    min_time_between_trades_sec=60,
+                    cooldown_after_loss_sec=300
+                )
+            )
+        else:
+            # Live mode - would use config-based factory
+            raise NotImplementedError("Live trading not yet implemented")
 
         # Position Manager
         self.position_manager = PositionManager()
@@ -205,10 +257,100 @@ class TradingEngine:
         # Load strategies
         await self._load_strategies()
 
+        # Initialize Scanner and Entry Timer
+        await self._initialize_scanner_and_entry()
+
         # Setup signal handlers
         self._setup_signals()
 
         logger.info("Engine initialization complete")
+
+    def _setup_correlation_id(self, setup) -> str:
+        """SetupDetectedEvent default correlation id for a setup."""
+        return f"setup_{setup.symbol}_{setup.setup_type.value}"
+
+    def _publish_event(self, event) -> bool:
+        """Fire-and-forget publish onto the Phase 2 event bus (if running)."""
+        if not self.event_bus:
+            return False
+        if hasattr(self.event_bus, "publish_fire_and_forget"):
+            return self.event_bus.publish_fire_and_forget(event)
+        # Backward-compat fallback: queue via a task on the running loop.
+        try:
+            asyncio.create_task(self.event_bus.publish(event))
+            return True
+        except RuntimeError:
+            logger.warning("EventBus publish dropped (no running loop): %s", event.event_type.value)
+            return False
+
+    async def _on_entry_filled(self, entry_order):
+        """Callback when an entry order is filled - execute the trade."""
+        try:
+            logger.info(f"Entry filled: {entry_order.id} {entry_order.symbol} {entry_order.direction} @ {entry_order.filled_price}")
+
+            # Thread correlation_id from the originating setup through the
+            # whole lifecycle (Setup -> Entry -> Signal -> Risk -> Order).
+            correlation_id = self._setup_correlation_id(entry_order.setup)
+
+            # Publish EntryFilledEvent
+            if self.event_bus:
+                event = EntryFilledEvent(entry_order=entry_order, source="entry_timer", correlation_id=correlation_id)
+                self._publish_event(event)
+
+            # Create signal for execution using correct SignalAction enum
+            action = SignalAction.OPEN_LONG if entry_order.direction == 1 else SignalAction.OPEN_SHORT
+
+            signal = Signal(
+                symbol=entry_order.symbol,
+                action=action,
+                size=Decimal(str(entry_order.quantity)),
+                price=Decimal(str(entry_order.filled_price)),
+                strategy="RegimeGatedScanner",
+                strength=SignalStrength.STRONG,
+                stop_loss=Decimal(str(entry_order.stop_loss)) if entry_order.stop_loss else None,
+                take_profit=Decimal(str(entry_order.take_profit_1)) if entry_order.take_profit_1 else None,
+                trailing_stop=None,
+                metadata={
+                    "entry_order_id": entry_order.id,
+                    "setup_type": entry_order.setup.setup_type.value,
+                    "regime": entry_order.setup.regime.name_str,
+                    "leverage": entry_order.leverage,
+                    "correlation_id": correlation_id
+                }
+            )
+
+            # Publish SignalGeneratedEvent
+            if self.event_bus:
+                event = SignalGeneratedEvent(signal=signal, source="entry_timer", correlation_id=correlation_id)
+                self._publish_event(event)
+
+            # Process through normal execution pipeline (await the async call)
+            await self._process_signal(signal)
+
+        except Exception as e:
+            logger.error(f"Error processing filled entry order: {e}")
+            # Re-raise to ensure failure is visible
+            raise
+
+    def _on_entry_rejected(self, entry_order, reason: str):
+        """Callback when an entry order is rejected/expired/cancelled."""
+        if not self.event_bus:
+            return
+        status = getattr(entry_order, "status", None)
+        if status == EntryStatus.EXPIRED:
+            event_type = EventType.ENTRY_EXPIRED
+        elif status == EntryStatus.CANCELLED:
+            event_type = EventType.ENTRY_CANCELLED
+        else:
+            event_type = EventType.ENTRY_REJECTED
+        event = EntryTerminatedEvent(
+            entry_order=entry_order,
+            event_type=event_type,
+            reason=reason,
+            source="entry_timer",
+            correlation_id=self._setup_correlation_id(entry_order.setup),
+        )
+        self._publish_event(event)
 
     async def _load_historical_data(self):
         """Load historical data for all symbols."""
@@ -230,6 +372,129 @@ class TradingEngine:
         # This would be configured via config file or strategy registry
         # For now, strategies are added via add_strategy()
         pass
+
+    async def _initialize_scanner_and_entry(self):
+        """Initialize the regime-gated scanner and entry timer."""
+        try:
+            from .scanner import RegimeGatedScanner, ScannerConfig
+            from .entry import RegimeAwareEntryTimer, EntryConfig
+            from data.binance import BinanceClient
+            from data.symbols import SymbolUniverse
+
+            # Create Binance client for scanner
+            self.binance_client = BinanceClient(
+                api_key="",
+                api_secret="",
+                testnet=(self.mode != EngineMode.LIVE)
+            )
+
+            # Create symbol universe (requires config dict; key names must
+            # match what SymbolUniverse.refresh() reads)
+            universe_config = {
+                "universe": {
+                    "quote": "USDT",
+                    "min_24h_volume_usd": 50_000_000,
+                    "max_pairs": 50
+                }
+            }
+            self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
+
+            # If symbols is ["*"], auto-discover top symbols using refresh()
+            if self.config.symbols == ["*"]:
+                discovered = await asyncio.to_thread(
+                    self.symbol_universe.refresh,
+                    force=True
+                )
+                self.config.symbols = discovered
+                logger.info(f"Auto-discovered {len(discovered)} symbols: {discovered}")
+            else:
+                # Still refresh universe to ensure cache is loaded
+                await asyncio.to_thread(self.symbol_universe.refresh, force=False)
+
+            # Register symbols with data manager
+            if self.data_manager is not None and self.config.symbols:
+                try:
+                    from .data_manager import DataSubscription, DataFrequency
+                    freq_map = {
+                        "1m": DataFrequency.MINUTE_1,
+                        "5m": DataFrequency.MINUTE_5,
+                        "15m": DataFrequency.MINUTE_15,
+                        "1h": DataFrequency.HOUR_1,
+                        "4h": DataFrequency.HOUR_4,
+                        "1d": DataFrequency.DAY_1,
+                    }
+                    freq = freq_map.get(self.config.timeframe, DataFrequency.HOUR_1)
+                    subscription = DataSubscription(
+                        symbols=list(self.config.symbols),
+                        frequencies=[freq],
+                        data_types=["ohlcv"],
+                    )
+                    result = self.data_manager.subscribe(subscription)
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception as e:
+                    logger.warning(f"DataManager subscribe skipped: {e}")
+
+            # Create scanner config
+            self._scanner_config = ScannerConfig(
+                min_volume_usd=50_000_000,
+                max_symbols=50,
+                er_window=96,
+                er_low=0.05,
+                er_high=0.12,
+                confirm_bars=3,
+                ema_fast=20,
+                ema_slow=50,
+                primary_timeframe=self.config.timeframe,
+                lookback_bars=self.config.lookback_bars
+            )
+
+            # Create scanner
+            self.scanner = RegimeGatedScanner(
+                client=self.binance_client,
+                universe=self.symbol_universe,
+                config=self._scanner_config
+            )
+
+            # Create entry config
+            self._entry_config = EntryConfig(
+                max_leverage=10,  # Locked at 10x per user constraint
+                default_leverage=10,
+                max_risk_per_trade=0.01,
+                order_expiry_hours=4
+            )
+
+            # Create entry timer (risk manager is None for paper/backtest)
+            self.entry_timer = RegimeAwareEntryTimer(
+                scanner=self.scanner,
+                universe=self.symbol_universe,
+                client=self.binance_client,
+                config=self._entry_config,
+                risk_manager=self.risk_manager
+            )
+
+            # Set up fill callback to execute orders
+            self.entry_timer.add_fill_callback(self._on_entry_filled)
+
+            # Initialize Event Bus and Trade State Machine (Phase 2)
+            self.event_bus = EventBus()
+            self.trade_state_machine = TradeStateMachine()
+
+            # Subscribe trade state machine to all event types
+            for event_type in EventType:
+                self.event_bus.subscribe(event_type, self.trade_state_machine.on_event)
+
+            # Entry-order terminations (expired/cancelled/rejected) become
+            # EntryTerminatedEvents
+            self.entry_timer.add_reject_callback(self._on_entry_rejected)
+
+            logger.info("Scanner and Entry Timer initialized")
+
+        except Exception as e:
+            logger.error(f"Failed to initialize scanner and entry timer: {e}")
+            # Fail fast - scanner is critical for regime-gated trading
+            if self.config.mode != EngineMode.BACKTEST:
+                raise
 
     def add_strategy(self, strategy: Any, config: Dict):
         """Add a strategy to the engine."""
@@ -274,6 +539,11 @@ class TradingEngine:
             self._report_task = asyncio.create_task(self._report_loop())
             self._snapshot_task = asyncio.create_task(self._snapshot_loop())
             self._state_save_task = asyncio.create_task(self._state_save_loop())
+            self._scan_task = asyncio.create_task(self._scan_loop())
+
+            # Start event bus
+            if self.event_bus:
+                await self.event_bus.start()
 
             logger.info(f"Engine started in {self.mode.value} mode")
 
@@ -302,7 +572,7 @@ class TradingEngine:
         self._notify_state_change()
 
         # Cancel background tasks
-        for task in [self._main_task, self._report_task, self._snapshot_task, self._state_save_task]:
+        for task in [self._main_task, self._report_task, self._snapshot_task, self._state_save_task, self._scan_task]:
             if task:
                 task.cancel()
                 try:
@@ -322,6 +592,10 @@ class TradingEngine:
         await self.order_manager.stop()
         await self.data_manager.stop()
         await self.broker.disconnect()
+
+        # Stop event bus
+        if self.event_bus:
+            await self.event_bus.stop()
 
         # Save final state
         await self._save_state()
@@ -410,6 +684,20 @@ class TradingEngine:
                         metadata=v
                     )
 
+        # Check for filled entry orders from scanner/entry timer
+        if self.entry_timer:
+            try:
+                prices = {
+                    "close": float(bar.close),
+                    "high": float(bar.high),
+                    "low": float(bar.low)
+                }
+                filled = self.entry_timer.check_fills(symbol, prices["close"], prices["high"], prices["low"])
+                for order in filled:
+                    logger.info(f"Entry order filled via check_fills: {order.id} {symbol}")
+            except Exception as e:
+                logger.error(f"Error checking entry fills for {symbol}: {e}")
+
         # Run strategies for this symbol
         for strategy_name, strategy in self.strategies.items():
             if symbol in strategy.symbols:
@@ -428,42 +716,134 @@ class TradingEngine:
                     self.metrics["errors"] += 1
 
     async def _process_signal(self, signal: Signal):
-        """Process a trading signal."""
+        """Process a trading signal with centralized risk approval gate."""
         logger.info(f"Processing signal: {signal.action.value} {signal.symbol} ({signal.strategy})")
 
-        # Risk check
-        if signal.size:
-            allowed, reason = await self.risk_manager.check_order(
-                signal.symbol,
-                "buy" if "long" in signal.action.value else "sell",
-                signal.size,
-                signal.price or self.data_manager.get_latest_price(signal.symbol),
-                self.portfolio_manager.get_total_equity(),
-                self.position_manager.get_all_positions()
+        # Get current price if not provided
+        current_price = float(signal.price) if signal.price else self.data_manager.get_latest_price(signal.symbol)
+        if not current_price:
+            logger.warning(f"No price available for {signal.symbol}, skipping signal")
+            return
+
+        # Correlation id for the whole lifecycle of this trade.
+        correlation_id = signal.metadata.get("correlation_id") if signal.metadata else None
+        if not correlation_id:
+            correlation_id = signal.signal_id
+
+        # Publish SignalGeneratedEvent for strategy signals (scanner entries already published in _on_entry_filled)
+        if self.event_bus and signal.strategy != "RegimeGatedScanner":
+            event = SignalGeneratedEvent(signal=signal, source="strategy", correlation_id=correlation_id)
+            self._publish_event(event)
+
+        # Centralized risk check using FuturesRiskManager.check_risk (PositionRisk with ALLOW/REJECT)
+        # This is the single risk approval gate for ALL orders (strategies + scanner entries)
+        if self.risk_manager and signal.size:
+            risk_result = self.risk_manager.check_risk(
+                symbol=signal.symbol,
+                side="long" if "long" in signal.action.value.lower() else "short",
+                entry_price=current_price,
+                stop_loss=float(signal.stop_loss) if signal.stop_loss else None,
+                equity=self.portfolio_manager.get_total_equity(),
+                positions=self.position_manager.get_all_positions()
             )
-            if not allowed:
-                logger.warning(f"Signal rejected by risk: {reason}")
+
+            # Publish RiskDecisionEvent
+            if self.event_bus:
+                event = RiskDecisionEvent(
+                    risk=risk_result,
+                    approved=(risk_result.action == RiskAction.ALLOW),
+                    signal_id=signal.signal_id,
+                    source="risk_manager",
+                    correlation_id=correlation_id,
+                )
+                self._publish_event(event)
+
+            if risk_result.action != RiskAction.ALLOW:
+                logger.warning(f"Signal rejected by risk gate: {risk_result.reason} (action={risk_result.action.value})")
                 self.alert_manager.warning(
                     title="Signal Rejected",
-                    message=f"{signal.strategy} {signal.symbol}: {reason}"
+                    message=f"{signal.strategy} {signal.symbol}: {risk_result.reason}"
                 )
                 return
 
-        # Execute via execution engine
+            # Use risk-approved quantity and leverage
+            approved_qty = risk_result.max_quantity
+            approved_leverage = risk_result.recommended_leverage
+
+            if risk_result.warnings:
+                for w in risk_result.warnings:
+                    logger.info(f"Risk warning for {signal.symbol}: {w}")
+        else:
+            # Fallback to signal size if no risk manager
+            approved_qty = float(signal.size)
+            approved_leverage = 10
+
+        # Execute via execution engine with risk-approved params
         result = await self.execution_engine.execute_order(
             symbol=signal.symbol,
             side="buy" if "long" in signal.action.value else "sell",
-            quantity=signal.size or Decimal("0"),
+            quantity=Decimal(str(approved_qty)),
             order_type="market" if not signal.price else "limit",
             price=signal.price,
             strategy=signal.strategy,
             stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
-            trailing_stop=signal.trailing_stop
+            trailing_stop=signal.trailing_stop,
+            leverage=approved_leverage
         )
 
         if result.success:
             self.metrics["trades"] += 1
+
+            # Publish OrderEvent for filled order
+            if self.event_bus:
+                # Event-only shadow Order: records the executed fill without
+                # touching the real OrderManager lifecycle.
+                from .order_manager import Order, OrderSide, OrderType, OrderStatus
+                is_buy = "long" in signal.action.value
+                order = Order(
+                    symbol=signal.symbol,
+                    side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                    type=OrderType.MARKET if not signal.price else OrderType.LIMIT,
+                    quantity=Decimal(str(approved_qty)),
+                    price=signal.price,
+                    client_order_id=result.order_id,
+                    status=OrderStatus.FILLED,
+                    filled_quantity=result.filled_quantity,
+                    avg_fill_price=result.avg_fill_price,
+                    leverage=approved_leverage
+                )
+                event = OrderEvent(order=order, event_type=EventType.ORDER_FILLED, source="execution_engine", correlation_id=correlation_id)
+                self._publish_event(event)
+
+                # Register the live position so its close (via
+                # _on_position_closed) can be threaded back onto the same
+                # trade context with the identical correlation_id.
+                from .position_manager import PositionSide
+                self.position_manager.open_position(
+                    symbol=signal.symbol,
+                    side=PositionSide.LONG if is_buy else PositionSide.SHORT,
+                    size=result.filled_quantity,
+                    entry_price=result.avg_fill_price,
+                    strategy=signal.strategy,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    trailing_stop=signal.trailing_stop,
+                    metadata={"correlation_id": correlation_id},
+                )
+
+                # Also publish PositionOpenedEvent
+                position_event = PositionEvent(
+                    symbol=signal.symbol,
+                    event_type=EventType.POSITION_OPENED,
+                    side="long" if is_buy else "short",
+                    entry_price=result.avg_fill_price,
+                    quantity=result.filled_quantity,
+                    leverage=approved_leverage,
+                    source="position_manager",
+                    correlation_id=correlation_id,
+                )
+                self._publish_event(position_event)
 
             if self.on_trade:
                 await self.on_trade(result)
@@ -473,9 +853,32 @@ class TradingEngine:
                 message=f"{signal.action.value} {result.filled_quantity} @ {result.avg_fill_price}",
                 symbol=signal.symbol,
                 strategy=signal.strategy,
-                metadata=result.to_dict()
+                metadata={
+                    "order_id": result.order_id,
+                    "success": result.success,
+                    "filled_quantity": str(result.filled_quantity),
+                    "avg_fill_price": str(result.avg_fill_price),
+                    "fees": str(result.fees),
+                }
             )
         else:
+            # Publish OrderEvent for rejected/failed order
+            if self.event_bus:
+                from .order_manager import Order, OrderSide, OrderType, OrderStatus
+                is_buy = "long" in signal.action.value
+                order = Order(
+                    symbol=signal.symbol,
+                    side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                    type=OrderType.MARKET if not signal.price else OrderType.LIMIT,
+                    quantity=Decimal(str(approved_qty)),
+                    price=signal.price,
+                    client_order_id=result.order_id,
+                    status=OrderStatus.REJECTED,
+                    leverage=approved_leverage
+                )
+                event = OrderEvent(order=order, event_type=EventType.ORDER_REJECTED, source="execution_engine", correlation_id=correlation_id)
+                self._publish_event(event)
+
             self.alert_manager.error(
                 title=f"Order Failed: {signal.symbol}",
                 message=result.error or "Unknown error",
@@ -498,8 +901,25 @@ class TradingEngine:
     def _on_position_closed(self, position):
         """Callback when position is closed."""
         # Record trade for reporting
-        trade = create_trade_from_position(position, position.exit_price, position.exit_reason)
+        trade = self.create_trade_from_position(position, position.exit_price, position.exit_reason)
         self.reporting_engine.add_trade(trade)
+
+        # Publish PositionClosedEvent (Phase 2 lifecycle)
+        if self.event_bus:
+            correlation_id = (position.metadata or {}).get("correlation_id")
+            self._publish_event(PositionEvent(
+                symbol=position.symbol,
+                event_type=EventType.POSITION_CLOSED,
+                side=getattr(position.side, "value", str(position.side)),
+                entry_price=position.entry_price,
+                exit_price=position.exit_price,
+                quantity=position.size,
+                leverage=10,  # Locked at 10x
+                realized_pnl=position.realized_pnl,
+                reason=position.exit_reason or "closed",
+                source="position_manager",
+                correlation_id=correlation_id,
+            ))
 
         # Update portfolio
         self.portfolio_manager.take_snapshot()
@@ -566,6 +986,63 @@ class TradingEngine:
                 break
             except Exception as e:
                 logger.error(f"State save loop error: {e}")
+
+    async def _scan_loop(self):
+        """Periodic scanner loop - scans for new setups and processes entries."""
+        # Initial delay before first scan
+        await asyncio.sleep(30)
+
+        while self.state in (EngineState.RUNNING, EngineState.PAUSED):
+            try:
+                # Check if scanner is initialized
+                if not self.scanner or not self.entry_timer:
+                    await asyncio.sleep(60)
+                    continue
+
+                # Check if enough time has passed since last scan
+                if self.last_scan_time:
+                    from datetime import timedelta
+                    time_since_scan = datetime.now(timezone.utc) - self.last_scan_time
+                    # Scan every 15 minutes (configurable)
+                    if time_since_scan < timedelta(minutes=15):
+                        await asyncio.sleep(30)
+                        continue
+
+                logger.info("Running regime-gated scan...")
+                equity = self.portfolio_manager.get_total_equity()
+
+                # Scan all symbols for setups
+                setups = self.scanner.scan_all()
+
+                if setups:
+                    logger.info(f"Found {len(setups)} setups from scanner")
+                    # Publish SetupDetectedEvent for each setup (correlation shared with downstream events)
+                    if self.event_bus:
+                        for setup in setups:
+                            event = SetupDetectedEvent(setup=setup, source="scanner", correlation_id=self._setup_correlation_id(setup))
+                            self._publish_event(event)
+
+                    # Process setups into entry orders
+                    orders = self.entry_timer.process_setups(setups, float(equity))
+                    logger.info(f"Created {len(orders)} entry orders")
+
+                    # Publish EntryOrderCreatedEvent for each order
+                    if self.event_bus:
+                        for order in orders:
+                            event = EntryOrderCreatedEvent(entry_order=order, source="entry_timer", correlation_id=self._setup_correlation_id(order.setup))
+                            self._publish_event(event)
+                else:
+                    logger.info("No setups found in this scan")
+
+                self.last_scan_time = datetime.now(timezone.utc)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Scan loop error: {e}")
+
+            # Sleep before next scan
+            await asyncio.sleep(60)
 
     async def _generate_report(self):
         """Generate and log performance report."""

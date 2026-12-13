@@ -216,7 +216,7 @@ class RegimeGatedScanner:
         # === TREND REGIME: Breakout/Pullback Setups ===
         elif regime.is_trending:
             direction = regime.direction
-            setups.extend(self._detect_trend_setups(symbol, df, last, prev, atr, close, pdh, pdl, direction, info))
+            setups.extend(self._detect_trend_setups(symbol, df, last, prev, atr, close, high, low, pdh, pdl, direction, info))
 
         # === NEUTRAL: Oversold/Overbought Mean Reversion ===
         elif regime == Regime.NEUTRAL:
@@ -314,6 +314,8 @@ class RegimeGatedScanner:
         prev: pd.Series,
         atr: float,
         close: float,
+        high: float,
+        low: float,
         pdh: float,
         pdl: float,
         direction: int,

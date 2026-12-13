@@ -35,6 +35,8 @@ class SymbolInfo:
     quote_volume_24h: float = 0.0
     price_change_pct: float = 0.0
     last_price: float = 0.0
+    bid_price: float = 0.0
+    ask_price: float = 0.0
     funding_rate: float = 0.0
     open_interest: float = 0.0
     updated_at: float = 0.0
@@ -154,11 +156,12 @@ class SymbolUniverse:
 
             # Get leverage brackets
             leverage_brackets = []
-            try:
-                lev_data = self.client._request("GET", "/fapi/v1/leverageBracket", {"symbol": symbol})
-                leverage_brackets = lev_data
-            except Exception:
-                pass
+            if getattr(self.client, "api_key", None):
+                try:
+                    lev_data = self.client._request("GET", "/fapi/v1/leverageBracket", {"symbol": symbol})
+                    leverage_brackets = lev_data
+                except Exception:
+                    pass
 
             info = SymbolInfo(
                 symbol=symbol,
@@ -178,6 +181,8 @@ class SymbolUniverse:
                 quote_volume_24h=ticker.quote_volume,
                 price_change_pct=ticker.price_change_percent,
                 last_price=ticker.last_price,
+                bid_price=getattr(ticker, "bid_price", 0.0),
+                ask_price=getattr(ticker, "ask_price", 0.0),
                 funding_rate=funding_rate,
                 open_interest=open_interest,
                 updated_at=time.time()
