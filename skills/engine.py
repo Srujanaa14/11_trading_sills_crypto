@@ -10,6 +10,8 @@ from enum import Enum
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import signal
+import hashlib
+import uuid
 
 from .strategy_base import Signal, SignalAction, SignalStrength
 from .scanner import RegimeGatedScanner, ScannerConfig, TradeSetup, SetupType, SetupQuality
@@ -71,8 +73,11 @@ class EngineConfig:
     max_slippage_bps: Decimal = Decimal("50")
 
     # Data
-    data_provider: str = "mock"
+    data_provider: str = "binance"  # Paper mode uses real Binance market data
     lookback_bars: int = 500
+
+    # Scanner
+    scan_interval_sec: int = 900  # 15 minutes default
 
     # Reporting
     report_interval_sec: int = 300  # 5 minutes
@@ -149,89 +154,126 @@ class TradingEngine:
         }
 
     async def initialize(self):
-        """Initialize all components."""
+        """Initialize all components.
+
+        Single-init: create BinanceClient + SymbolUniverse once first,
+        then register data providers, risk manager, historical load, etc.
+        Order matters: client+universe before DataManager (which may register
+        BinanceRestProvider against it), then risk (with real client/universe/portfolio),
+        then historical discovery after symbol resolution.
+        """
         logger.info(f"Initializing engine: {self.config.name}")
 
         # Import components locally to avoid circular imports
-        from .data_manager import DataManager, MockDataProvider, DataFrequency
-        from .risk import RiskManager, RiskConfig
+        from .data_manager import DataManager, MockDataProvider, DataFrequency, BinanceRestProvider
         from .position_manager import PositionManager
         from .order_manager import OrderManager
         from .portfolio import PortfolioManager
         from .execution import ExecutionEngine, ExecutionParams
         from .alerts import AlertManager, AlertConfig, AlertChannel
         from .reporting import ReportingEngine
+        from .risk import FuturesRiskManager, RiskLimits
+        from data.binance import BinanceClient
+        from data.symbols import SymbolUniverse
 
-        # Data Manager
+        # ── Step 1: Create BinanceClient (production, unauthenticated for market data) ──
+        self.binance_client = BinanceClient(api_key="", api_secret="", testnet=False)
+        logger.info("BinanceClient created (production, unauthenticated)")
+
+        # ── Step 2: Create SymbolUniverse (shared across all components) ──
+        universe_config = {
+            "universe": {
+                "quote": "USDT",
+                "min_24h_volume_usd": 50_000_000,
+                "max_pairs": 50,
+            }
+        }
+        self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
+        # Auto-discover symbols if ["*"] specified
+        if self.config.symbols == ["*"]:
+            discovered = await asyncio.to_thread(self.symbol_universe.refresh, force=True)
+            self.config.symbols = discovered
+            logger.info(f"Auto-discovered {len(discovered)} symbols: {discovered[:5]}...")
+        else:
+            # Still refresh to load cache
+            await asyncio.to_thread(self.symbol_universe.refresh, force=False)
+
+        # ── Step 3: Data Manager with BinanceRestProvider registered ──
         self.data_manager = DataManager(self.config.__dict__)
 
-        # Register data provider
         if self.config.data_provider == "mock":
             provider = MockDataProvider()
             self.data_manager.register_rest_provider("mock", provider)
             self.data_manager.register_ws_provider("mock", provider)
+        elif self.config.data_provider == "binance":
+            # Use Binance REST provider for historical data in paper/live mode
+            rest_provider = BinanceRestProvider(self.binance_client)
+            self.data_manager.register_rest_provider("binance", rest_provider)
 
         await self.data_manager.start()
 
-        # Load historical data for strategies
+        # ── Step 4: Load historical data for strategies (after symbols resolved) ──
         await self._load_historical_data()
 
-        # Broker (mock for paper/backtest)
+        # ── Step 5: Broker (mock for paper/backtest) ──
         if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
             from .broker import MockBroker
             self.broker = MockBroker({"initial_balance": float(self.config.initial_capital)})
         else:
-            # Live broker would be configured here
             raise NotImplementedError("Live trading not yet implemented")
 
         await self.broker.connect()
 
-        # Risk Manager
-        from .risk import FuturesRiskManager, RiskLimits, create_risk_manager_from_config
-
-        if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
-            # For paper/backtest, create a minimal risk manager with mock client/universe
-            # We'll use the binance_client and symbol_universe if available
-            self.risk_manager = FuturesRiskManager(
-                client=self.binance_client,
-                universe=self.symbol_universe,
-                budget_manager=self.portfolio_manager,
-                config=RiskLimits(
-                    max_position_pct=float(self.config.max_position_size_pct),
-                    max_leverage=10,  # Locked at 10x
-                    default_leverage=10,
-                    min_leverage=1,
-                    max_portfolio_risk_pct=0.06,
-                    max_correlated_risk_pct=0.03,
-                    max_single_symbol_pct=0.05,
-                    max_daily_drawdown_pct=0.03,
-                    max_weekly_drawdown_pct=0.05,
-                    max_total_drawdown_pct=0.20,
-                    max_open_positions=10,
-                    min_time_between_trades_sec=60,
-                    cooldown_after_loss_sec=300
-                )
+        # ── Step 6: Risk Manager with REAL client, universe, and portfolio ──
+        # Paper mode is flagged explicitly so check_risk uses its paper branch
+        # even though a real (unauthenticated) client/universe now exist.
+        self.risk_manager = FuturesRiskManager(
+            client=self.binance_client,
+            universe=self.symbol_universe,
+            budget_manager=self.portfolio_manager,  # will be set after portfolio init
+            config=RiskLimits(
+                max_position_pct=float(self.config.max_position_size_pct),
+                max_leverage=10,  # Locked at 10x
+                default_leverage=10,
+                min_leverage=1,
+                max_portfolio_risk_pct=0.06,
+                max_correlated_risk_pct=0.03,
+                max_single_symbol_pct=0.05,
+                max_daily_drawdown_pct=0.03,
+                max_weekly_drawdown_pct=0.05,
+                max_total_drawdown_pct=0.20,
+                max_open_positions=10,
+                min_time_between_trades_sec=60,
+                cooldown_after_loss_sec=300
             )
-        else:
-            # Live mode - would use config-based factory
-            raise NotImplementedError("Live trading not yet implemented")
+        )
 
-        # Position Manager
+        # ── Step 7: Position Manager ──
         self.position_manager = PositionManager()
         self.position_manager.on_position_close = self._on_position_closed
+        # Stage D (PT12): Wire SL/TP auto-close callbacks
+        self.position_manager.on_stop_loss_hit = self._on_stop_loss_hit
+        self.position_manager.on_take_profit_hit = self._on_take_profit_hit
 
-        # Order Manager
+        # ── Step 8: Order Manager ──
         self.order_manager = OrderManager(broker=self.broker)
         await self.order_manager.start()
 
-        # Portfolio Manager
+        # ── Step 9: Portfolio Manager ──
         self.portfolio_manager = PortfolioManager(
             broker=self.broker,
             position_manager=self.position_manager
         )
         await self.portfolio_manager.initialize()
 
-        # Execution Engine
+        # Stage D (PT13): Wire PositionManager -> PortfolioManager for funding tracking
+        self.position_manager._portfolio_ref = self.portfolio_manager
+
+        # Now that portfolio_manager exists, wire it into risk manager
+        self.risk_manager.budget_manager = self.portfolio_manager
+        self.risk_manager.paper_mode = self.mode in (EngineMode.PAPER, EngineMode.BACKTEST)
+
+        # ── Step 10: Execution Engine ──
         exec_params = ExecutionParams(
             max_slippage_bps=self.config.max_slippage_bps
         )
@@ -243,7 +285,7 @@ class TradingEngine:
             position_manager=self.position_manager
         )
 
-        # Alert Manager
+        # ── Step 11: Alert Manager ──
         alert_config = AlertConfig(
             channels=[AlertChannel.CONSOLE, AlertChannel.FILE],
             log_file="logs/engine_alerts.log"
@@ -251,23 +293,69 @@ class TradingEngine:
         self.alert_manager = AlertManager(alert_config)
         await self.alert_manager.start()
 
-        # Reporting Engine
+        # ── Step 12: Reporting Engine ──
         self.reporting_engine = ReportingEngine()
 
-        # Load strategies
+        # ── Step 13: Load strategies ──
         await self._load_strategies()
 
-        # Initialize Scanner and Entry Timer
+        # ── Step 14: Initialize Scanner and Entry Timer (reuses shared client/universe) ──
         await self._initialize_scanner_and_entry()
 
-        # Setup signal handlers
+        # ── Step 15: Setup signal handlers ──
         self._setup_signals()
 
         logger.info("Engine initialization complete")
 
     def _setup_correlation_id(self, setup) -> str:
-        """SetupDetectedEvent default correlation id for a setup."""
-        return f"setup_{setup.symbol}_{setup.setup_type.value}"
+        """SetupDetectedEvent default correlation id for a setup.
+
+        Generates a unique UUID at detection time (PT09).
+        This replaces the deterministic 'setup_{symbol}_{type}' format
+        with a truly unique identifier that persists through the trade lifecycle.
+        """
+        # Use UUID for unique correlation ID at detection
+        return f"trade_{uuid.uuid4().hex[:16]}"
+
+    def _filter_duplicate_setups(self, setups: list) -> list:
+        """
+        PT10: Filter out setups that would create duplicate trades.
+
+        Checks if there's already an active trade (position or pending entry)
+        for the same symbol and side. Returns only setups that don't conflict.
+        """
+        if not setups:
+            return setups
+
+        filtered = []
+        for setup in setups:
+            symbol = setup.symbol
+            side = "long" if setup.direction == 1 else "short"
+
+            # Check for existing open position
+            has_open_position = False
+            for pos_id, position in self.position_manager.positions.items():
+                if position.symbol == symbol and position.side.value == side:
+                    if position.status in (PositionStatus.OPEN, PositionStatus.OPENING):
+                        has_open_position = True
+                        break
+
+            # Check for pending entry orders
+            has_pending_entry = False
+            if self.entry_timer:
+                for pending_symbol, orders in self.entry_timer._pending_orders.items():
+                    if pending_symbol == symbol:
+                        for order in orders:
+                            if order.direction == setup.direction:
+                                has_pending_entry = True
+                                break
+
+            if has_open_position or has_pending_entry:
+                logger.info(f"Filtered duplicate setup: {symbol} {side} (open_position={has_open_position}, pending_entry={has_pending_entry})")
+            else:
+                filtered.append(setup)
+
+        return filtered
 
     def _publish_event(self, event) -> bool:
         """Fire-and-forget publish onto the Phase 2 event bus (if running)."""
@@ -374,44 +462,18 @@ class TradingEngine:
         pass
 
     async def _initialize_scanner_and_entry(self):
-        """Initialize the regime-gated scanner and entry timer."""
+        """Initialize the regime-gated scanner and entry timer (reuses shared client/universe)."""
         try:
             from .scanner import RegimeGatedScanner, ScannerConfig
             from .entry import RegimeAwareEntryTimer, EntryConfig
-            from data.binance import BinanceClient
-            from data.symbols import SymbolUniverse
+            from .event_bus import EventBus
+            from .trade_state import TradeStateMachine
+            from .events import EventType
 
-            # Create Binance client for scanner
-            self.binance_client = BinanceClient(
-                api_key="",
-                api_secret="",
-                testnet=(self.mode != EngineMode.LIVE)
-            )
+            # Reuse shared BinanceClient and SymbolUniverse from initialize()
+            # (created once in single-init sequence before this method is called)
 
-            # Create symbol universe (requires config dict; key names must
-            # match what SymbolUniverse.refresh() reads)
-            universe_config = {
-                "universe": {
-                    "quote": "USDT",
-                    "min_24h_volume_usd": 50_000_000,
-                    "max_pairs": 50
-                }
-            }
-            self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
-
-            # If symbols is ["*"], auto-discover top symbols using refresh()
-            if self.config.symbols == ["*"]:
-                discovered = await asyncio.to_thread(
-                    self.symbol_universe.refresh,
-                    force=True
-                )
-                self.config.symbols = discovered
-                logger.info(f"Auto-discovered {len(discovered)} symbols: {discovered}")
-            else:
-                # Still refresh universe to ensure cache is loaded
-                await asyncio.to_thread(self.symbol_universe.refresh, force=False)
-
-            # Register symbols with data manager
+            # Register symbols with data manager (if not already subscribed)
             if self.data_manager is not None and self.config.symbols:
                 try:
                     from .data_manager import DataSubscription, DataFrequency
@@ -449,7 +511,7 @@ class TradingEngine:
                 lookback_bars=self.config.lookback_bars
             )
 
-            # Create scanner
+            # Create scanner using SHARED client and universe
             self.scanner = RegimeGatedScanner(
                 client=self.binance_client,
                 universe=self.symbol_universe,
@@ -464,7 +526,7 @@ class TradingEngine:
                 order_expiry_hours=4
             )
 
-            # Create entry timer (risk manager is None for paper/backtest)
+            # Create entry timer using SHARED client, universe, and risk manager
             self.entry_timer = RegimeAwareEntryTimer(
                 scanner=self.scanner,
                 universe=self.symbol_universe,
@@ -488,7 +550,7 @@ class TradingEngine:
             # EntryTerminatedEvents
             self.entry_timer.add_reject_callback(self._on_entry_rejected)
 
-            logger.info("Scanner and Entry Timer initialized")
+            logger.info("Scanner and Entry Timer initialized (reusing shared client/universe)")
 
         except Exception as e:
             logger.error(f"Failed to initialize scanner and entry timer: {e}")
@@ -665,10 +727,18 @@ class TradingEngine:
         await self.portfolio_manager.sync_balances()
         self.portfolio_manager.take_snapshot()
 
-        # Update positions with current price
+        # Update positions with current price and funding rate (Stage D PT13)
+        funding_rate = None
+        try:
+            premium = self.binance_client.get_premium_index(symbol)
+            if premium and "lastFundingRate" in premium:
+                funding_rate = Decimal(str(premium["lastFundingRate"]))
+        except Exception as e:
+            logger.debug(f"Could not fetch funding rate for {symbol}: {e}")
+
         for pos_id, position in list(self.position_manager.positions.items()):
             if position.symbol == symbol:
-                self.position_manager.update_position(pos_id, bar.close)
+                self.position_manager.update_position(pos_id, bar.close, funding_rate)
 
         # Check risk limits
         if self.risk_manager is not None:
@@ -779,9 +849,10 @@ class TradingEngine:
             approved_leverage = 10
 
         # Execute via execution engine with risk-approved params
+        is_buy = "long" in signal.action.value.lower()
         result = await self.execution_engine.execute_order(
             symbol=signal.symbol,
-            side="buy" if "long" in signal.action.value else "sell",
+            side="buy" if is_buy else "sell",
             quantity=Decimal(str(approved_qty)),
             order_type="market" if not signal.price else "limit",
             price=signal.price,
@@ -795,12 +866,49 @@ class TradingEngine:
         if result.success:
             self.metrics["trades"] += 1
 
-            # Publish OrderEvent for filled order
+            # PT11a: Capital reservation - reserve margin for this position
+            # The risk manager's check_risk already calculated margin_required
+            # We track it via the budget manager (portfolio)
+            if self.risk_manager and hasattr(self.risk_manager, 'budget_manager'):
+                try:
+                    margin_required = risk_result.margin_required if 'risk_result' in locals() else 0
+                    if margin_required > 0:
+                        # Reserve capital by reducing available equity
+                        self.risk_manager.budget_manager.reserve_margin(margin_required)
+                except Exception as e:
+                    logger.warning(f"Capital reservation failed: {e}")
+
+            # PT11b: Move position-open logic outside event_bus guard
+            # Register the live position first so its close (via
+            # _on_position_closed) can be threaded back onto the same
+            # trade context with the identical correlation_id.
+            from .position_manager import PositionSide
+            position = self.position_manager.open_position(
+                symbol=signal.symbol,
+                side=PositionSide.LONG if is_buy else PositionSide.SHORT,
+                size=result.filled_quantity,
+                entry_price=result.avg_fill_price,
+                strategy=signal.strategy,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                trailing_stop=signal.trailing_stop,
+                metadata={"correlation_id": correlation_id},
+            )
+
+            # PT11c: Seed fees_paid on position open with entry fees from execution result
+            if position and result.fees:
+                position.fees_paid = result.fees
+                logger.debug(f"Seeded fees_paid={result.fees} for position {position.position_id}")
+
+            # Stage D (PT13): Store reserved margin on position for accurate release
+            if position and 'risk_result' in locals() and risk_result.margin_required > 0:
+                position.reserved_margin = risk_result.margin_required
+
+            # Publish events (inside event_bus guard)
             if self.event_bus:
                 # Event-only shadow Order: records the executed fill without
                 # touching the real OrderManager lifecycle.
                 from .order_manager import Order, OrderSide, OrderType, OrderStatus
-                is_buy = "long" in signal.action.value
                 order = Order(
                     symbol=signal.symbol,
                     side=OrderSide.BUY if is_buy else OrderSide.SELL,
@@ -815,22 +923,6 @@ class TradingEngine:
                 )
                 event = OrderEvent(order=order, event_type=EventType.ORDER_FILLED, source="execution_engine", correlation_id=correlation_id)
                 self._publish_event(event)
-
-                # Register the live position so its close (via
-                # _on_position_closed) can be threaded back onto the same
-                # trade context with the identical correlation_id.
-                from .position_manager import PositionSide
-                self.position_manager.open_position(
-                    symbol=signal.symbol,
-                    side=PositionSide.LONG if is_buy else PositionSide.SHORT,
-                    size=result.filled_quantity,
-                    entry_price=result.avg_fill_price,
-                    strategy=signal.strategy,
-                    stop_loss=signal.stop_loss,
-                    take_profit=signal.take_profit,
-                    trailing_stop=signal.trailing_stop,
-                    metadata={"correlation_id": correlation_id},
-                )
 
                 # Also publish PositionOpenedEvent
                 position_event = PositionEvent(
@@ -900,6 +992,19 @@ class TradingEngine:
 
     def _on_position_closed(self, position):
         """Callback when position is closed."""
+        # PT11a: Release reserved margin back to free balance
+        try:
+            # Stage D (PT13): Use reserved_margin stored on position at open time
+            # Fallback to notional/10 for backward compatibility
+            margin_used = position.reserved_margin
+            if margin_used is None:
+                notional = position.size * position.entry_price
+                margin_used = notional / Decimal("10")  # 10x leverage
+            self.portfolio_manager.release_margin(margin_used)
+            logger.debug(f"Released margin {margin_used} for closed position {position.position_id}")
+        except Exception as e:
+            logger.warning(f"Margin release failed for {position.position_id}: {e}")
+
         # Record trade for reporting
         trade = self.create_trade_from_position(position, position.exit_price, position.exit_reason)
         self.reporting_engine.add_trade(trade)
@@ -927,6 +1032,36 @@ class TradingEngine:
         if self.on_position_change:
             self.on_position_change(position)
 
+    # Stage D (PT12): SL/TP auto-close handlers
+    def _on_stop_loss_hit(self, position, trigger_price):
+        """Handle stop loss hit - close position at trigger price with fees."""
+        logger.info(f"Stop loss hit for {position.position_id} @ {trigger_price}")
+        self._close_position_at_price(position.position_id, trigger_price, "stop_loss")
+
+    def _on_take_profit_hit(self, position, trigger_price):
+        """Handle take profit hit - close position at trigger price with fees."""
+        logger.info(f"Take profit hit for {position.position_id} @ {trigger_price}")
+        self._close_position_at_price(position.position_id, trigger_price, "take_profit")
+
+    def _close_position_at_price(self, position_id: str, price: Decimal, reason: str):
+        """Close a position at a specific price (Stage D PT12 synchronous paper sim).
+
+        Called from the sync PositionManager callbacks, which run inside the
+        event loop thread, so we cannot await the async execution engine here
+        (that would deadlock). In paper mode we simulate the exit fee directly
+        using the same taker rate the execution engine models (0.04%).
+        """
+        position = self.position_manager.positions.get(position_id)
+        if not position:
+            logger.warning(f"Position not found for auto-close: {position_id}")
+            return
+
+        # Simulated taker exit fee (paper mode)
+        exit_fees = position.size * price * Decimal("0.0004")
+
+        # Close with exit fees (PT13: subtracted in realized_pnl)
+        self.position_manager.close_position(position_id, price, reason, exit_fees)
+
     def create_trade_from_position(self, position, exit_price, exit_reason):
         """Create trade record from closed position."""
         from .reporting import create_trade_from_position
@@ -937,7 +1072,8 @@ class TradingEngine:
         for pos_id, position in list(self.position_manager.positions.items()):
             price = self.data_manager.get_latest_price(position.symbol)
             if price:
-                await self.position_manager.close_position(pos_id, price, reason)
+                # Fix: close_position is sync, don't await it
+                self.position_manager.close_position(pos_id, price, reason)
 
     async def _report_loop(self):
         """Periodic reporting loop."""
@@ -988,7 +1124,7 @@ class TradingEngine:
                 logger.error(f"State save loop error: {e}")
 
     async def _scan_loop(self):
-        """Periodic scanner loop - scans for new setups and processes entries."""
+        """Periodic scanner loop - scans for new setups and processes entries (non-blocking)."""
         # Initial delay before first scan
         await asyncio.sleep(30)
 
@@ -999,37 +1135,48 @@ class TradingEngine:
                     await asyncio.sleep(60)
                     continue
 
-                # Check if enough time has passed since last scan
+                # Check if enough time has passed since last scan (config-driven)
                 if self.last_scan_time:
                     from datetime import timedelta
                     time_since_scan = datetime.now(timezone.utc) - self.last_scan_time
-                    # Scan every 15 minutes (configurable)
-                    if time_since_scan < timedelta(minutes=15):
+                    scan_interval = timedelta(seconds=self.config.scan_interval_sec)
+                    if time_since_scan < scan_interval:
                         await asyncio.sleep(30)
                         continue
 
                 logger.info("Running regime-gated scan...")
                 equity = self.portfolio_manager.get_total_equity()
 
-                # Scan all symbols for setups
-                setups = self.scanner.scan_all()
+                # Scan all symbols for setups (non-blocking)
+                setups = await asyncio.to_thread(self.scanner.scan_all)
 
                 if setups:
                     logger.info(f"Found {len(setups)} setups from scanner")
                     # Publish SetupDetectedEvent for each setup (correlation shared with downstream events)
-                    if self.event_bus:
-                        for setup in setups:
-                            event = SetupDetectedEvent(setup=setup, source="scanner", correlation_id=self._setup_correlation_id(setup))
+                    # PT09: Generate unique correlation_id ONCE at detection time
+                    for setup in setups:
+                        correlation_id = self._setup_correlation_id(setup)
+                        # Store correlation_id on setup for downstream use
+                        setup.metadata["correlation_id"] = correlation_id
+                        if self.event_bus:
+                            event = SetupDetectedEvent(setup=setup, source="scanner", correlation_id=correlation_id)
                             self._publish_event(event)
 
-                    # Process setups into entry orders
-                    orders = self.entry_timer.process_setups(setups, float(equity))
+                    # Process setups into entry orders (non-blocking if CPU-bound)
+                    # PT10: Filter out setups that would create duplicate trades
+                    setups_to_process = self._filter_duplicate_setups(setups)
+                    if len(setups_to_process) < len(setups):
+                        logger.info(f"Filtered {len(setups) - len(setups_to_process)} duplicate setups")
+
+                    orders = await asyncio.to_thread(self.entry_timer.process_setups, setups_to_process, float(equity))
                     logger.info(f"Created {len(orders)} entry orders")
 
                     # Publish EntryOrderCreatedEvent for each order
                     if self.event_bus:
                         for order in orders:
-                            event = EntryOrderCreatedEvent(entry_order=order, source="entry_timer", correlation_id=self._setup_correlation_id(order.setup))
+                            # Use the correlation_id stored on the setup
+                            correlation_id = order.setup.metadata.get("correlation_id") or self._setup_correlation_id(order.setup)
+                            event = EntryOrderCreatedEvent(entry_order=order, source="entry_timer", correlation_id=correlation_id)
                             self._publish_event(event)
                 else:
                     logger.info("No setups found in this scan")

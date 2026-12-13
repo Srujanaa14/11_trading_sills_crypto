@@ -140,6 +140,8 @@ class RegimeGatedScanner:
 
         # Cache for processed data
         self._data_cache: Dict[str, pd.DataFrame] = {}
+        self._cache_timestamps: Dict[str, datetime] = {}
+        self._cache_ttl_seconds: int = 60  # Cache TTL: 60 seconds
         self._last_scan_time: Optional[datetime] = None
         self._last_setups: List[TradeSetup] = []
 
@@ -148,12 +150,22 @@ class RegimeGatedScanner:
         timeframe = timeframe or self.config.primary_timeframe
         bars = bars or self.config.lookback_bars
 
-        # Check cache
+        # Check cache with TTL
         cache_key = f"{symbol}_{timeframe}"
+        now = datetime.now(timezone.utc)
         if cache_key in self._data_cache:
             cached = self._data_cache[cache_key]
-            if len(cached) >= bars:
-                return cached.tail(bars).copy()
+            cache_time = self._cache_timestamps.get(cache_key)
+            # Invalidate if cache is older than TTL
+            if cache_time and (now - cache_time).total_seconds() < self._cache_ttl_seconds:
+                if len(cached) >= bars:
+                    return cached.tail(bars).copy()
+            else:
+                # Cache expired - remove it
+                logger.debug(f"Cache expired for {cache_key}, will refetch")
+                del self._data_cache[cache_key]
+                if cache_key in self._cache_timestamps:
+                    del self._cache_timestamps[cache_key]
 
         # Fetch from Binance
         try:
@@ -165,23 +177,26 @@ class RegimeGatedScanner:
             # Process with regime detector
             df = self.regime_detector.process(df)
             self._data_cache[cache_key] = df
+            self._cache_timestamps[cache_key] = now
             return df.tail(bars).copy()
         except Exception as e:
             logger.error(f"Failed to fetch data for {symbol}: {e}")
             return pd.DataFrame()
 
     def scan_symbol(self, symbol: str) -> List[TradeSetup]:
-        """Scan a single symbol for setups."""
+        """Scan a single symbol for setups with detailed rejection diagnostics."""
         setups = []
 
         # Fetch data
         df = self.fetch_data(symbol)
         if df.empty or len(df) < 150:
+            logger.debug(f"[{symbol}] Rejected: insufficient data ({len(df)} bars < 150)")
             return setups
 
         # Get symbol info
         info = self.universe.get_info(symbol)
         if not info:
+            logger.debug(f"[{symbol}] Rejected: no symbol info from universe")
             return setups
 
         # Current bar
@@ -200,12 +215,16 @@ class RegimeGatedScanner:
 
         # Skip if ATR too low (dead market)
         if atr / close < self.config.min_atr_pct:
+            logger.debug(f"[{symbol}] Rejected: ATR too low (atr={atr:.6f}, close={close:.6f}, ratio={atr/close:.6f} < min_atr_pct={self.config.min_atr_pct})")
             return setups
 
         # Check spread
         spread_pct = (info.ask_price - info.bid_price) / info.last_price if info.ask_price > 0 else 0
         if spread_pct > self.config.max_spread_pct:
+            logger.debug(f"[{symbol}] Rejected: spread too wide (spread={spread_pct:.6f} > max_spread_pct={self.config.max_spread_pct}, bid={info.bid_price:.6f}, ask={info.ask_price:.6f})")
             return setups
+
+        logger.debug(f"[{symbol}] Passed basic filters: regime={regime.name_str}, atr_pct={atr/close:.6f}, spread_pct={spread_pct:.6f}")
 
         # === RANGE REGIME: Grid Setups ===
         if regime == Regime.RANGE:
@@ -223,6 +242,10 @@ class RegimeGatedScanner:
             setup = self._detect_oversold_setup(symbol, df, last, atr, close, info)
             if setup:
                 setups.append(setup)
+            else:
+                logger.debug(f"[{symbol}] NEUTRAL rejected: no oversold/overbought setup (dist_from_ema={(close-last['ema_slow'])/last['ema_slow']:.4f})")
+        else:
+            logger.debug(f"[{symbol}] Rejected: regime={regime.name_str} has no setups (RANGE/TREND/NEUTRAL only) direction={regime.direction}")
 
         return setups
 
@@ -248,6 +271,7 @@ class RegimeGatedScanner:
                 break
 
         if n_levels is None:
+            logger.debug(f"[{symbol}] Grid rejected: no valid n_levels (W={2 * W:.6f} < min_spacing={self.config.grid_min_spacing_pct * close:.6f})")
             return None
 
         spacing = 2 * W / n_levels
@@ -265,6 +289,7 @@ class RegimeGatedScanner:
         stop_hi = close + ns * spacing + buf
 
         if stop_lo <= 0:
+            logger.debug(f"[{symbol}] Grid rejected: stop_lo <= 0 (stop_lo={stop_lo:.6f})")
             return None
 
         # Entry is current price (grid centers here)
@@ -280,6 +305,7 @@ class RegimeGatedScanner:
         rr = reward / risk if risk > 0 else 0
 
         if rr < self.config.min_risk_reward:
+            logger.debug(f"[{symbol}] Grid rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, risk={risk:.6f}, reward={reward:.6f})")
             return None
 
         return TradeSetup(
@@ -336,6 +362,7 @@ class RegimeGatedScanner:
             pullback_level = level - self.config.trend_pull_atr * atr
 
         if not np.isfinite(level) or level == 0:
+            logger.debug(f"[{symbol}] Trend rejected: invalid level (level={level}, direction={direction}, pdh={pdh}, pdl={pdl})")
             return setups
 
         # Setup 1: Breakout detected, waiting for pullback
@@ -475,6 +502,8 @@ class RegimeGatedScanner:
                         "ema_slow": ema_slow
                     }
                 )
+            else:
+                logger.debug(f"[{symbol}] Oversold bounce rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, dist_from_ema_pct={dist_from_ema*100:.3f}%)")
 
         # Overbought: price significantly above EMA50
         elif dist_from_ema > 0.02:
@@ -505,7 +534,10 @@ class RegimeGatedScanner:
                         "ema_slow": ema_slow
                     }
                 )
+            else:
+                logger.debug(f"[{symbol}] Overbought bounce rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, dist_from_ema_pct={dist_from_ema*100:.3f}%)")
 
+        logger.debug(f"[{symbol}] Oversold check: not oversold/overbought (dist_from_ema_pct={dist_from_ema*100:.3f}%, threshold=2.0%)")
         return None
 
     def scan_all(self, symbols: Optional[List[str]] = None) -> List[TradeSetup]:

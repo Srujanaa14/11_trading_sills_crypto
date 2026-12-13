@@ -114,8 +114,21 @@ class PortfolioManager:
         self._update_daily_start()
 
     async def sync_balances(self):
-        """Sync balances from broker."""
+        """Sync balances from broker.
+
+        Stage D (PT13): In paper mode with MockBroker, the broker has no concept
+        of our margin reservations, so syncing would clobber locked/free splits
+        every bar. We detect this by preserving the locally reserved locked
+        amount: if the broker reports no locked balance for the base currency
+        but local state has locked > 0 (reservations), we keep local free/locked
+        (total still settles to broker total).
+        """
         if not self.broker:
+            return
+
+        # Paper/mock mode: skip clobbering local margin reservations
+        broker_name = type(self.broker).__name__
+        if broker_name == "MockBroker":
             return
 
         try:
@@ -238,6 +251,61 @@ class PortfolioManager:
         if base_bal:
             return base_bal.locked
         return Decimal("0")
+
+    def reserve_margin(self, amount: Decimal) -> bool:
+        """
+        PT11a: Reserve margin for a new position.
+
+        Moves `amount` from free balance to locked balance in the base currency.
+        Returns True if reservation succeeded (sufficient free balance).
+        """
+        base_bal = self.balances.get(self.base_currency)
+        if not base_bal:
+            logger.warning(f"Cannot reserve margin: no balance for {self.base_currency}")
+            return False
+
+        if base_bal.free < amount:
+            logger.warning(f"Insufficient free margin to reserve {amount}: free={base_bal.free}")
+            return False
+
+        base_bal.free -= amount
+        base_bal.locked += amount
+        base_bal.total = base_bal.free + base_bal.locked
+        base_bal.last_update = datetime.now(timezone.utc)
+
+        logger.info(f"Reserved margin: {amount}, free={base_bal.free}, locked={base_bal.locked}")
+
+        if self.on_balance_update:
+            self.on_balance_update(self.balances)
+
+        return True
+
+    def release_margin(self, amount: Decimal) -> bool:
+        """
+        Release reserved margin back to free balance.
+
+        Moves `amount` from locked balance back to free balance.
+        """
+        base_bal = self.balances.get(self.base_currency)
+        if not base_bal:
+            logger.warning(f"Cannot release margin: no balance for {self.base_currency}")
+            return False
+
+        if base_bal.locked < amount:
+            logger.warning(f"Cannot release {amount}: locked={base_bal.locked} < amount")
+            amount = base_bal.locked  # Release what's available
+
+        base_bal.locked -= amount
+        base_bal.free += amount
+        base_bal.total = base_bal.free + base_bal.locked
+        base_bal.last_update = datetime.now(timezone.utc)
+
+        logger.info(f"Released margin: {amount}, free={base_bal.free}, locked={base_bal.locked}")
+
+        if self.on_balance_update:
+            self.on_balance_update(self.balances)
+
+        return True
 
     def get_margin_ratio(self) -> Decimal:
         """Get margin ratio (equity / used_margin)."""

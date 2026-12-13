@@ -33,8 +33,8 @@ class RiskLimits:
     """Risk limits configuration."""
     # Per-position
     max_position_pct: float = 0.02          # 2% equity per position
-    max_leverage: int = 20                   # Max leverage
-    default_leverage: int = 10               # Default leverage
+    max_leverage: int = 10                   # Max leverage (locked at 10x)
+    default_leverage: int = 10               # Default leverage (locked at 10x)
     min_leverage: int = 1                    # Min leverage
 
     # Portfolio
@@ -616,10 +616,17 @@ class FuturesRiskManager:
 
         effective_sl = stop_loss or (entry_price * (0.98 if direction > 0 else 1.02))
 
-        # Paper/backtest (no live universe): size directly from the risk limits.
-        # assess_position() needs live SymbolInfo + account margins, and the
-        # engine creates this manager before the universe is loaded.
-        if self.universe is None or self.client is None:
+        # Paper mode: size directly from the risk limits. The engine now
+        # shares a real client/universe even in paper mode, so detect paper
+        # by the absence of live credentials instead of None checks.
+        is_paper = getattr(self, "paper_mode", False) or self.client is None
+        # Client created with empty keys in paper mode has no api_key attribute
+        # or an empty one; treat that as paper.
+        if not is_paper and self.client is not None:
+            api_key = getattr(self.client, "api_key", None)
+            if api_key is not None and str(api_key).strip() == "":
+                is_paper = True
+        if is_paper:
             if equity <= 0:
                 return PositionRisk(symbol=symbol, action=RiskAction.REJECT,
                                     max_quantity=0, recommended_leverage=10, risk_pct=0,
@@ -650,7 +657,7 @@ class FuturesRiskManager:
 
         # Create a mock EntrySignal for the assessment
         from skills.entry import EntrySignal
-        mock_signal = EntrySignal.BREAKOUT
+        mock_signal = EntrySignal.TREND_BREAKOUT
 
         return self.assess_position(
             symbol=symbol,
@@ -662,6 +669,28 @@ class FuturesRiskManager:
             atr=atr,
             equity=equity
         )
+
+    def validate_entry(self, order, equity: float) -> bool:
+        """Validate an entry order (used by RegimeAwareEntryTimer.process_setups).
+
+        Wraps check_risk using the order's symbol/side/entry/stop. Returns
+        True when the risk check allows the position. Paper mode routes
+        through the paper branch of check_risk automatically.
+        """
+        try:
+            side = "long" if getattr(order, "direction", 1) == 1 else "short"
+            risk = self.check_risk(
+                symbol=order.symbol,
+                side=side,
+                entry_price=float(order.entry_price),
+                stop_loss=float(order.stop_loss) if getattr(order, "stop_loss", None) is not None else None,
+                equity=float(equity),
+                positions=None,
+            )
+            return risk.action == RiskAction.ALLOW
+        except Exception as e:
+            logger.error(f"validate_entry failed for {getattr(order, 'symbol', '?')}: {e}")
+            return False
 
     def check_order(self, symbol: str, side: str, size: float, price: float,
                     equity: float, positions):
@@ -684,13 +713,14 @@ def create_risk_manager_from_config(
     client,
     universe,
     budget_manager,
-    config: Dict
+    config: Dict,
+    paper_mode: bool = False
 ) -> FuturesRiskManager:
     """Factory function to create risk manager from config."""
     risk_cfg = config.get("risk", {})
     cfg = RiskLimits(
         max_position_pct=risk_cfg.get("max_position_pct", 0.02),
-        max_leverage=risk_cfg.get("max_leverage", 20),
+        max_leverage=risk_cfg.get("max_leverage", 10),
         default_leverage=risk_cfg.get("default_leverage", 10),
         min_leverage=risk_cfg.get("min_leverage", 1),
         max_portfolio_risk_pct=risk_cfg.get("max_portfolio_risk_pct", 0.06),
@@ -709,7 +739,9 @@ def create_risk_manager_from_config(
         cooldown_after_loss_sec=risk_cfg.get("cooldown_after_loss_sec", 300),
         max_funding_cost_pct=risk_cfg.get("max_funding_cost_pct", 0.001)
     )
-    return FuturesRiskManager(client, universe, budget_manager, cfg)
+    manager = FuturesRiskManager(client, universe, budget_manager, cfg)
+    manager.paper_mode = paper_mode
+    return manager
 
 
 # Backward-compatibility aliases for legacy imports

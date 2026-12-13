@@ -587,6 +587,76 @@ class MockDataProvider(DataProvider):
         pass
 
 
+class BinanceRestProvider(DataProvider):
+    """Binance REST API data provider - wraps BinanceClient for DataManager."""
+
+    def __init__(self, client: 'BinanceClient'):
+        self.client = client
+
+    async def get_klines(self, symbol: str, interval: str, start: datetime, end: datetime, limit: int = None) -> pd.DataFrame:
+        """Fetch klines from Binance via REST."""
+        # Map DataManager interval to Binance interval
+        interval_map = {
+            "1m": "1m",
+            "5m": "5m",
+            "15m": "15m",
+            "1h": "1h",
+            "4h": "4h",
+            "1d": "1d",
+        }
+        binance_interval = interval_map.get(interval, "1h")
+
+        # BinanceClient.get_klines is sync - run in executor
+        loop = asyncio.get_running_loop()
+        df = await loop.run_in_executor(
+            None,
+            lambda: self.client.get_klines_df(symbol, binance_interval, limit=limit or 500)
+        )
+
+        if df is not None and not df.empty:
+            # Ensure timezone-aware index
+            if df.index.tz is None:
+                df.index = df.index.tz_localize(timezone.utc)
+            elif df.index.tz != timezone.utc:
+                df.index = df.index.tz_convert(timezone.utc)
+
+            # Filter by time range if provided
+            if start:
+                df = df[df.index >= start]
+            if end:
+                df = df[df.index <= end]
+
+        return df if df is not None else pd.DataFrame()
+
+    async def get_funding_rates(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        """Fetch funding rates from Binance via REST."""
+        loop = asyncio.get_running_loop()
+        df = await loop.run_in_executor(
+            None,
+            lambda: self.client.get_funding_rate_df(symbol, limit=500)
+        )
+
+        if df is not None and not df.empty:
+            if df.index.tz is None:
+                df.index = df.index.tz_localize(timezone.utc)
+            elif df.index.tz != timezone.utc:
+                df.index = df.index.tz_convert(timezone.utc)
+
+            if start:
+                df = df[df.index >= start]
+            if end:
+                df = df[df.index <= end]
+
+        return df if df is not None else pd.DataFrame()
+
+    async def subscribe(self, symbol: str, interval: str, callback: Callable):
+        """Subscribe via WebSocket - delegate to DataManager's WS handling."""
+        pass  # DataManager handles WS subscriptions directly
+
+    async def unsubscribe(self, symbol: str, interval: str):
+        pass
+
+
 def init_data_manager(config: Dict = None) -> DataManager:
     """Initialize a data manager from config (backward-compatible factory)."""
     return DataManager(config or {})
