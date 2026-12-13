@@ -2,8 +2,13 @@ name: Deploy Bot2 to Hetzner Cloud
 
 on:
   push:
-    branches: [master]
-  workflow_dispatch:  # Allow manual trigger
+    branches: [ScannerUpdate, master]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to deploy"
+        required: true
+        default: "ScannerUpdate"
 
 jobs:
   deploy:
@@ -32,36 +37,44 @@ jobs:
 
       # ---------------------------------------------------------
       # 3. Deploy to Hetzner server
+      #    Expects the one-time bootstrap (deploy/setup-hetzner.sh) to
+      #    have already cloned the repo + created venv + systemd unit.
       # ---------------------------------------------------------
       - name: Deploy to Hetzner
         env:
           HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_USER: ${{ secrets.HETZNER_USER }}
+          DEPLOY_BRANCH: ${{ github.event.inputs.branch || github.ref_name }}
         run: |
           set -euo pipefail
 
-          echo "🔧 Connecting to Hetzner server..."
+          echo "🔧 Connecting to Hetzner server (branch: ${DEPLOY_BRANCH})..."
 
-          # SSH command that runs on the Hetzner server
           ssh -o StrictHostKeyChecking=no \
               -o ConnectTimeout=30 \
-              "${HETZNER_USER}@${HETZNER_HOST}" << 'ENDSSH'
+              "${HETZNER_USER}@${HETZNER_HOST}" "DEPLOY_BRANCH=${DEPLOY_BRANCH} bash -s" << 'ENDSSH'
 
           set -euo pipefail
 
-          echo "📁 Navigating to bot directory..."
-          cd ~/11_trading_sills_crypto
+          echo "📁 Locating bot directory..."
+          APP_HOME=$(getent passwd "$(id -un)" | cut -d: -f6)
+          if [ "$(id -un)" = "root" ] && [ -d /home/algobot/11_trading_sills_crypto ]; then
+            APP_HOME=/home/algobot
+          fi
+          REPO="$APP_HOME/11_trading_sills_crypto"
+          cd "$REPO"
 
-          echo "🔄 Pulling latest changes..."
-          git fetch origin
-          git reset --hard origin/master
+          OWNER=$(stat -c '%U' "$REPO")
+          run_as_owner() {
+            if [ "$(id -un)" = "$OWNER" ]; then "$@"; else sudo -u "$OWNER" "$@"; fi
+          }
 
-          echo "🐍 Activating virtual environment..."
-          source venv/bin/activate
+          echo "🔄 Pulling latest changes (${DEPLOY_BRANCH})..."
+          run_as_owner git fetch origin
+          run_as_owner git reset --hard "origin/${DEPLOY_BRANCH}"
 
           echo "📦 Installing/updating dependencies..."
-          pip install --upgrade pip -q
-          pip install -r requirements.txt -q
+          run_as_owner "$REPO/venv/bin/pip" install --quiet -r requirements.txt
 
           echo "🔄 Restarting systemd service..."
           sudo systemctl restart algo-bot

@@ -1,0 +1,25 @@
+[Unit]
+Description=Bot2 Crypto Trading Bot (algo-bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Change User to the account that owns the checkout (e.g. `deploy`).
+# setup-hetzner.sh keeps this in sync with the user it was run as.
+User=algobot
+WorkingDirectory=/home/algobot/11_trading_sills_crypto
+EnvironmentFile=-/home/algobot/11_trading_sills_crypto/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/algobot/11_trading_sills_crypto/venv/bin/python main.py run
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+StandardOutput=append:/home/algobot/11_trading_sills_crypto/logs/algobot.log
+StandardError=append:/home/algobot/11_trading_sills_crypto/logs/algobot.log
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
