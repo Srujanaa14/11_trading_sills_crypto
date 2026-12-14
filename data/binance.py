@@ -541,10 +541,6 @@ class BinanceClient:
         self._reconnect_count = 0
         self._reconnect_delay = 1.0
 
-    def _on_open(self, ws: WebSocketApp):
-        logger.info("WS connected")
-        self._running = True
-
     def _match_stream(self, pattern: str, stream: str) -> bool:
         """Simple stream pattern matching."""
         if pattern == "*":
