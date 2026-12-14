@@ -104,7 +104,7 @@ class EntryConfig:
     # Risk sizing
     max_risk_per_trade: float = 0.01  # 1% equity per trade
     max_leverage: int = 10
-    default_leverage: int = 5
+    default_leverage: int = 10
 
     # Order management
     entry_limit_offset_bps: int = 5  # Limit order offset in basis points
@@ -649,7 +649,7 @@ def create_entry_timer_from_config(
         trend_setup_expiry_hours=entry_cfg.get("trend_setup_expiry_hours", 24),
         max_risk_per_trade=entry_cfg.get("max_risk_per_trade", 0.01),
         max_leverage=entry_cfg.get("max_leverage", 10),
-        default_leverage=entry_cfg.get("default_leverage", 5),
+        default_leverage=entry_cfg.get("default_leverage", 10),
         entry_limit_offset_bps=entry_cfg.get("entry_limit_offset_bps", 5),
         order_expiry_hours=entry_cfg.get("order_expiry_hours", 4),
         max_pending_orders_per_symbol=entry_cfg.get("max_pending_orders_per_symbol", 3),

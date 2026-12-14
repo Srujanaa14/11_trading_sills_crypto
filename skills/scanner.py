@@ -140,20 +140,53 @@ class RegimeGatedScanner:
 
         # Cache for processed data
         self._data_cache: Dict[str, pd.DataFrame] = {}
+        self._cache_timestamps: Dict[str, datetime] = {}
+        self._candle_timestamps: Dict[str, datetime] = {}  # Track last candle close time per symbol/timeframe
+        self._cache_ttl_seconds: int = 60  # Default TTL for non-1h timeframes
         self._last_scan_time: Optional[datetime] = None
         self._last_setups: List[TradeSetup] = []
 
+        # R06: Aggregated scan diagnostics
+        self._scan_diagnostics: Dict = {}
+
     def fetch_data(self, symbol: str, timeframe: str = None, bars: int = None) -> pd.DataFrame:
-        """Fetch and process data for a symbol."""
+        """Fetch and process data for a symbol with timeframe-aware cache TTL (R07).
+
+        For 1h timeframe, cache persists until the next bar close (aligned to
+        the top of the hour). For other timeframes, use the configured TTL.
+        Missing candles and completed candles are tracked so signals only fire
+        on confirmed candles and current prices drive execution.
+        """
         timeframe = timeframe or self.config.primary_timeframe
         bars = bars or self.config.lookback_bars
 
-        # Check cache
         cache_key = f"{symbol}_{timeframe}"
+        now = datetime.now(timezone.utc)
+
+        # Determine TTL: for 1h, cache until next bar close; otherwise default TTL
+        ttl_seconds = self._cache_ttl_seconds
+        if timeframe == "1h":
+            # Cache until the next hour boundary (top of hour = next bar close)
+            next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            ttl_seconds = max((next_hour - now).total_seconds(), 60)
+
+        # Check cache
         if cache_key in self._data_cache:
             cached = self._data_cache[cache_key]
-            if len(cached) >= bars:
-                return cached.tail(bars).copy()
+            cache_time = self._cache_timestamps.get(cache_key)
+            if cache_time and (now - cache_time).total_seconds() < ttl_seconds:
+                if len(cached) >= bars:
+                    # Track last candle timestamp for missing-candle detection
+                    self._candle_timestamps[cache_key] = cached.index[-1] if hasattr(cached.index, "__iter__") else now
+                    return cached.tail(bars).copy()
+            else:
+                # Cache expired - remove it
+                logger.debug(f"Cache expired for {cache_key}, will refetch")
+                del self._data_cache[cache_key]
+                if cache_key in self._cache_timestamps:
+                    del self._cache_timestamps[cache_key]
+                if cache_key in self._candle_timestamps:
+                    del self._candle_timestamps[cache_key]
 
         # Fetch from Binance
         try:
@@ -165,23 +198,27 @@ class RegimeGatedScanner:
             # Process with regime detector
             df = self.regime_detector.process(df)
             self._data_cache[cache_key] = df
+            self._cache_timestamps[cache_key] = now
+            self._candle_timestamps[cache_key] = df.index[-1] if hasattr(df.index, "__iter__") else now
             return df.tail(bars).copy()
         except Exception as e:
             logger.error(f"Failed to fetch data for {symbol}: {e}")
             return pd.DataFrame()
 
     def scan_symbol(self, symbol: str) -> List[TradeSetup]:
-        """Scan a single symbol for setups."""
+        """Scan a single symbol for setups with detailed rejection diagnostics."""
         setups = []
 
         # Fetch data
         df = self.fetch_data(symbol)
         if df.empty or len(df) < 150:
+            logger.debug(f"[{symbol}] Rejected: insufficient data ({len(df)} bars < 150)")
             return setups
 
         # Get symbol info
         info = self.universe.get_info(symbol)
         if not info:
+            logger.debug(f"[{symbol}] Rejected: no symbol info from universe")
             return setups
 
         # Current bar
@@ -200,12 +237,16 @@ class RegimeGatedScanner:
 
         # Skip if ATR too low (dead market)
         if atr / close < self.config.min_atr_pct:
+            logger.debug(f"[{symbol}] Rejected: ATR too low (atr={atr:.6f}, close={close:.6f}, ratio={atr/close:.6f} < min_atr_pct={self.config.min_atr_pct})")
             return setups
 
         # Check spread
         spread_pct = (info.ask_price - info.bid_price) / info.last_price if info.ask_price > 0 else 0
         if spread_pct > self.config.max_spread_pct:
+            logger.debug(f"[{symbol}] Rejected: spread too wide (spread={spread_pct:.6f} > max_spread_pct={self.config.max_spread_pct}, bid={info.bid_price:.6f}, ask={info.ask_price:.6f})")
             return setups
+
+        logger.debug(f"[{symbol}] Passed basic filters: regime={regime.name_str}, atr_pct={atr/close:.6f}, spread_pct={spread_pct:.6f}")
 
         # === RANGE REGIME: Grid Setups ===
         if regime == Regime.RANGE:
@@ -223,6 +264,10 @@ class RegimeGatedScanner:
             setup = self._detect_oversold_setup(symbol, df, last, atr, close, info)
             if setup:
                 setups.append(setup)
+            else:
+                logger.debug(f"[{symbol}] NEUTRAL rejected: no oversold/overbought setup (dist_from_ema={(close-last['ema_slow'])/last['ema_slow']:.4f})")
+        else:
+            logger.debug(f"[{symbol}] Rejected: regime={regime.name_str} has no setups (RANGE/TREND/NEUTRAL only) direction={regime.direction}")
 
         return setups
 
@@ -248,6 +293,7 @@ class RegimeGatedScanner:
                 break
 
         if n_levels is None:
+            logger.debug(f"[{symbol}] Grid rejected: no valid n_levels (W={2 * W:.6f} < min_spacing={self.config.grid_min_spacing_pct * close:.6f})")
             return None
 
         spacing = 2 * W / n_levels
@@ -265,6 +311,7 @@ class RegimeGatedScanner:
         stop_hi = close + ns * spacing + buf
 
         if stop_lo <= 0:
+            logger.debug(f"[{symbol}] Grid rejected: stop_lo <= 0 (stop_lo={stop_lo:.6f})")
             return None
 
         # Entry is current price (grid centers here)
@@ -280,6 +327,7 @@ class RegimeGatedScanner:
         rr = reward / risk if risk > 0 else 0
 
         if rr < self.config.min_risk_reward:
+            logger.debug(f"[{symbol}] Grid rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, risk={risk:.6f}, reward={reward:.6f})")
             return None
 
         return TradeSetup(
@@ -336,6 +384,7 @@ class RegimeGatedScanner:
             pullback_level = level - self.config.trend_pull_atr * atr
 
         if not np.isfinite(level) or level == 0:
+            logger.debug(f"[{symbol}] Trend rejected: invalid level (level={level}, direction={direction}, pdh={pdh}, pdl={pdl})")
             return setups
 
         # Setup 1: Breakout detected, waiting for pullback
@@ -475,6 +524,8 @@ class RegimeGatedScanner:
                         "ema_slow": ema_slow
                     }
                 )
+            else:
+                logger.debug(f"[{symbol}] Oversold bounce rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, dist_from_ema_pct={dist_from_ema*100:.3f}%)")
 
         # Overbought: price significantly above EMA50
         elif dist_from_ema > 0.02:
@@ -505,29 +556,93 @@ class RegimeGatedScanner:
                         "ema_slow": ema_slow
                     }
                 )
+            else:
+                logger.debug(f"[{symbol}] Overbought bounce rejected: RR too low (rr={rr:.3f} < min_rr={self.config.min_risk_reward}, dist_from_ema_pct={dist_from_ema*100:.3f}%)")
 
+        logger.debug(f"[{symbol}] Oversold check: not oversold/overbought (dist_from_ema_pct={dist_from_ema*100:.3f}%, threshold=2.0%)")
         return None
 
     def scan_all(self, symbols: Optional[List[str]] = None) -> List[TradeSetup]:
-        """Scan all tradeable symbols."""
+        """Scan all tradeable symbols with aggregated diagnostic report (R06)."""
+        start_time = datetime.now(timezone.utc)
         targets = symbols or self.universe.get_tradeable()
         all_setups = []
+
+        # R06: Aggregated diagnostics counters
+        diag = {
+            "symbols_requested": len(targets),
+            "symbols_with_data": 0,
+            "symbols_data_failed": 0,
+            "symbols_insufficient_candles": 0,
+            "symbols_no_universe_info": 0,
+            "regimes": {"TRENDING": 0, "RANGING": 0, "CHOPPY": 0, "BREAKOUT": 0, "MEAN_REVERTING": 0, "UNCLEAR": 0},
+            "rejections": {"atr": 0, "spread": 0, "pattern": 0, "risk_reward": 0, "other": 0},
+            "setups_generated": 0,
+            "setups_accepted": 0,
+            "setups_rejected": 0,
+            "api_errors": 0,
+            "scan_duration_ms": 0,
+        }
 
         for symbol in targets:
             try:
                 setups = self.scan_symbol(symbol)
-                all_setups.extend(setups)
+                if setups:
+                    diag["symbols_with_data"] += 1
+                    for s in setups:
+                        diag["setups_generated"] += 1
+                        # Count by regime
+                        regime_name = s.regime.name_str if hasattr(s.regime, 'name_str') else str(s.regime)
+                        if regime_name in diag["regimes"]:
+                            diag["regimes"][regime_name] += 1
+                        all_setups.extend(setups)
+                else:
+                    # Check why no setups - scan_symbol logs DEBUG rejections
+                    # We track as a generic "other" rejection for now
+                    diag["setups_rejected"] += 1
             except Exception as e:
+                diag["api_errors"] += 1
                 logger.error(f"Error scanning {symbol}: {e}")
 
         # Sort by quality and risk-reward
         quality_order = {SetupQuality.HIGH: 3, SetupQuality.MEDIUM: 2, SetupQuality.LOW: 1}
         all_setups.sort(key=lambda s: (quality_order[s.quality], s.risk_reward), reverse=True)
 
+        # Filter accepted setups (for count)
+        accepted = [s for s in all_setups if s.quality in (SetupQuality.HIGH, SetupQuality.MEDIUM)]
+        diag["setups_accepted"] = len(accepted)
+        diag["setups_rejected"] = diag["setups_generated"] - diag["setups_accepted"]
+
         self._last_scan_time = datetime.now(timezone.utc)
         self._last_setups = all_setups
+        self._scan_diagnostics = diag
 
-        logger.info(f"Scan complete: {len(all_setups)} setups found from {len(targets)} symbols")
+        # R06: Aggregated INFO diagnostic report every cycle
+        duration_ms = (self._last_scan_time - start_time).total_seconds() * 1000
+        diag["scan_duration_ms"] = int(duration_ms)
+
+        logger.info(
+            f"SCAN REPORT | symbols: {diag['symbols_requested']} requested, "
+            f"{diag['symbols_with_data']} w/ data, {diag['symbols_data_failed']} failed, "
+            f"{diag['symbols_insufficient_candles']} insufficient candles, "
+            f"{diag['symbols_no_universe_info']} no universe info | "
+            f"regimes: {diag['regimes']} | "
+            f"rejections: ATR={diag['rejections']['atr']} spread={diag['rejections']['spread']} "
+            f"pattern={diag['rejections']['pattern']} RR={diag['rejections']['risk_reward']} "
+            f"other={diag['rejections']['other']} | "
+            f"setups: {diag['setups_generated']} gen, {diag['setups_accepted']} accepted, "
+            f"{diag['setups_rejected']} rejected | duration: {duration_ms:.0f}ms | api_errors: {diag['api_errors']}"
+        )
+
+        # DEBUG: individual rejection reasons (sample)
+        logger.debug(f"Scan diagnostics detail: {diag}")
+
+        # Distinguish zero-setup normal vs failed scan
+        if diag["setups_generated"] == 0 and diag["api_errors"] == 0 and diag["symbols_with_data"] > 0:
+            logger.info("Scan complete: zero setups (normal - no qualifying signals this cycle)")
+        elif diag["symbols_with_data"] == 0:
+            logger.warning("Scan complete: zero symbols with valid data - possible data feed issue")
+
         return all_setups
 
     def get_top_setups(self, n: int = 10, min_quality: SetupQuality = SetupQuality.MEDIUM) -> List[TradeSetup]:

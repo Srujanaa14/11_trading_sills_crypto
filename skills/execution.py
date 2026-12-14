@@ -830,7 +830,7 @@ class ExecutionEngine:
                 return self.params.base_slippage_bps * (Decimal("1") + notional / depth_notional * Decimal("10"))
             return self.params.base_slippage_bps
 
-        elif self.params.slippage_model == SlippageModel.ALQUIST:
+        elif self.params.slippage_model == SlippageModel.ALMQUIST:
             # Almgren-Chriss model
             sigma = market_state.volatility / Decimal("100")  # Daily vol
             tau = Decimal(str(self.params.execution_horizon_sec)) / Decimal("86400")  # Horizon in days

@@ -162,9 +162,13 @@ class Bot2:
         self.operations = None
         self.cli = None
         self.running = False
+        self._initialized = False  # R02: double-init guard
 
     async def initialize(self, config_path: str = None):
-        """Initialize all components."""
+        """Initialize all components (exactly once)."""
+        if self._initialized:
+            self.logger.warning("Bot2 already initialized; skipping duplicate initialize()")
+            return
         # 1. Configuration
         self.config_manager = init_config(
             config_dir=config_path or "config",
@@ -202,20 +206,12 @@ class Bot2:
         engine_cfg = config.get("engine", {})
         symbols = engine_cfg.get("symbols", ["BTCUSDT"])
         if symbols == ["*"] or symbols == "*":
-            try:
-                client = BinanceClient(testnet=broker_cfg.get("testnet", True))
-                tickers = client.get_all_tickers_24h()
-                usdt = [t for t in tickers if t.symbol.endswith("USDT")]
-                usdt.sort(key=lambda t: float(t.quote_volume), reverse=True)
-                symbols = [t.symbol for t in usdt[:50]]
-                engine_cfg["symbols"] = symbols
-                config["engine"]["symbols"] = symbols
-                self.logger.info(f"Auto-discovered top 50 symbols: {symbols[:10]}...")
-            except Exception as e:
-                self.logger.warning(f"Auto-discover failed: {e}; falling back to BTCUSDT")
-                symbols = ["BTCUSDT"]
-                engine_cfg["symbols"] = symbols
-                config["engine"]["symbols"] = symbols
+            # Let the engine handle auto-discovery via SymbolUniverse.refresh()
+            # We just mark it for the engine to handle
+            self.logger.info("Auto-discovery enabled - engine will discover top 50 symbols via SymbolUniverse")
+            symbols = ["*"]
+            engine_cfg["symbols"] = symbols
+            config["engine"]["symbols"] = symbols
 
         # 7. Alert Manager
         self.alert_manager = init_alerts(config.get("alerts", {}))
@@ -234,7 +230,7 @@ class Bot2:
 
         # 9. Add Strategies
         strategies_cfg = config.get("strategies", {})
-        engine_symbols = engine_cfg.get("symbols", ["BTCUSDT"])
+        engine_symbols = self.engine.config.symbols
         for name, strat_cfg in strategies_cfg.items():
             if strat_cfg.get("enabled", False):
                 strat_symbols = strat_cfg.get("symbols", [])
@@ -259,6 +255,7 @@ class Bot2:
         self.cli = CLI(self.engine, self.config_manager)
 
         self.logger.info("Bot2 initialized successfully")
+        self._initialized = True
 
     async def start(self):
         """Start the trading engine."""

@@ -63,6 +63,10 @@ class Position:
     exit_time: Optional[datetime] = None
     exit_reason: Optional[str] = None
 
+    # Funding tracking (Stage D PT13)
+    funding_last_applied: Optional[datetime] = None
+    reserved_margin: Optional[Decimal] = None
+
     def to_dict(self) -> Dict:
         return {
             "symbol": self.symbol,
@@ -150,7 +154,16 @@ class PositionManager:
         trailing_stop: Optional[Decimal] = None,
         metadata: Optional[Dict] = None
     ) -> Position:
-        """Open a new position."""
+        """Open a new position with duplicate prevention (R05)."""
+        # R05: Duplicate prevention - check for existing open/pending/reserved positions
+        existing = self.get_positions_by_symbol(symbol)
+        for pos in existing:
+            if pos.status in (PositionStatus.OPENING, PositionStatus.OPEN):
+                if pos.side == side:
+                    raise ValueError(f"Duplicate position: {symbol} {side.value} already open/opening (id={pos.position_id})")
+                # Opposing signal policy: reject (grid strategies should handle via separate logic)
+                raise ValueError(f"Opposing position exists: {symbol} {pos.side.value} open, cannot open {side.value}")
+
         if position_id is None:
             position_id = f"{symbol}_{strategy}_{datetime.now(timezone.utc).timestamp()}"
 
@@ -194,7 +207,10 @@ class PositionManager:
         exit_reason: str = "manual",
         fees: Decimal = Decimal("0")
     ) -> Optional[Position]:
-        """Close a position."""
+        """Close a position.
+
+        PT13: realized_pnl = price_pnl - total_fees_paid (entry + exit) - funding_paid
+        """
         position = self.positions.get(position_id)
         if not position:
             logger.warning(f"Position not found: {position_id}")
@@ -204,14 +220,18 @@ class PositionManager:
             logger.warning(f"Position already closed: {position_id}")
             return position
 
-        # Calculate realized PnL
+        # Calculate price PnL
         if position.side == PositionSide.LONG:
-            pnl = (exit_price - position.entry_price) * position.size
+            price_pnl = (exit_price - position.entry_price) * position.size
         else:
-            pnl = (position.entry_price - exit_price) * position.size
+            price_pnl = (position.entry_price - exit_price) * position.size
 
-        position.realized_pnl = pnl - fees
-        position.fees_paid += fees
+        # PT13: Total fees = entry fees_paid (seeded at open) + exit fees (passed now)
+        total_fees = position.fees_paid + fees
+
+        # PT13: realized PnL = price PnL - total fees - funding paid
+        position.realized_pnl = price_pnl - total_fees - position.funding_paid
+        position.fees_paid = total_fees  # Update to cumulative total
         position.exit_price = exit_price
         position.exit_time = datetime.now(timezone.utc)
         position.exit_reason = exit_reason
@@ -278,11 +298,44 @@ class PositionManager:
         if position.trailing_stop:
             self._update_trailing_stop(position, current_price)
 
-        # Handle funding
-        if funding_rate:
-            funding_pnl = position.size * current_price * funding_rate
-            position.funding_paid += funding_pnl
-            position.unrealized_pnl -= funding_pnl
+        # Handle funding - apply every 8h at 00/08/16 UTC (Binance schedule)
+        if funding_rate is not None:
+            now = datetime.now(timezone.utc)
+            last = position.funding_last_applied
+
+            # Check if we've crossed an 8-hour boundary since last application
+            should_apply = False
+            if last is None:
+                should_apply = True
+            else:
+                # Binance funding times: 00:00, 08:00, 16:00 UTC
+                last_h8 = (last.hour // 8) * 8
+                now_h8 = (now.hour // 8) * 8
+                # Check if we moved to a new 8-hour window
+                if now.date() > last.date() or now_h8 > last_h8:
+                    should_apply = True
+
+            if should_apply:
+                # Funding payment = notional * rate
+                # Long pays when rate > 0 (funding_paid increases = cost)
+                # Short receives when rate > 0 (funding_paid decreases = income)
+                notional = position.size * current_price
+                funding_payment = notional * funding_rate
+
+                if position.side == PositionSide.LONG:
+                    # Long pays positive rate, receives negative rate
+                    position.funding_paid += funding_payment
+                else:
+                    # Short receives positive rate (negative cost), pays negative rate
+                    position.funding_paid -= funding_payment
+
+                position.unrealized_pnl -= funding_payment
+                position.funding_last_applied = now
+
+                # Notify portfolio for tracking total funding cash flow
+                if self.on_position_update and hasattr(self, '_portfolio_ref') and self._portfolio_ref:
+                    # Record funding as a cash flow (positive = cost for long, income for short)
+                    self._portfolio_ref.record_funding(funding_payment if position.side == PositionSide.LONG else -funding_payment)
 
         position.last_update = datetime.now(timezone.utc)
 
@@ -363,14 +416,33 @@ class PositionManager:
             # Close entirely
             return self.close_position(position_id, price, "reduce_full", fees)
 
-        # Calculate realized PnL for reduced portion
+        # PT13: Realized PnL for reduced portion = price_pnl - exit_fees - proportional funding/fees
+        # Entry fees are proportional to size reduced; funding is proportional too
         if position.side == PositionSide.LONG:
-            pnl = (price - position.entry_price) * size
+            price_pnl = (price - position.entry_price) * size
         else:
-            pnl = (position.entry_price - price) * size
+            price_pnl = (position.entry_price - price) * size
 
-        position.realized_pnl += pnl - fees
-        position.fees_paid += fees
+        # Calculate proportional entry fees and funding for the reduced portion
+        total_size = position.size
+        proportional_entry_fees = (position.fees_paid * size / total_size) if total_size > 0 else Decimal("0")
+        proportional_funding = (position.funding_paid * size / total_size) if total_size > 0 else Decimal("0")
+
+        # Realized PnL = price PnL - exit fees - proportional entry fees - proportional funding
+        position.realized_pnl += price_pnl - fees - proportional_entry_fees - proportional_funding
+
+        # Update cumulative tracking: add exit fees, subtract proportional amounts (now realized)
+        position.fees_paid += fees - proportional_entry_fees
+        position.funding_paid -= proportional_funding
+
+        # PRORATE reserved margin (Stage D: release proportional margin on reduce)
+        if position.reserved_margin:
+            released_margin = position.reserved_margin * size / total_size
+            if hasattr(self, '_portfolio_ref') and self._portfolio_ref:
+                self._portfolio_ref.release_margin(released_margin)
+            position.reserved_margin -= released_margin
+            logger.debug(f"Released prorated margin {released_margin} on reduce, remaining: {position.reserved_margin}")
+
         position.size -= size
         position.last_update = datetime.now(timezone.utc)
         position.status = PositionStatus.REDUCING

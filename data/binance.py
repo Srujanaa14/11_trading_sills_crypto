@@ -117,6 +117,12 @@ class BinanceClient:
         self._ws_lock = Lock()
         self._callbacks: Dict[str, List[Callable]] = {}
         self._running = False
+        # Reconnection / backoff state (R01)
+        self._reconnect_delay: float = 1.0
+        self._max_reconnect_delay: float = 60.0
+        self._reconnect_count: int = 0
+        self._should_reconnect: bool = True
+        self._reconnect_thread: Optional[Thread] = None
 
     # ==================== REST API ====================
 
@@ -137,9 +143,11 @@ class BinanceClient:
         method: str,
         endpoint: str,
         params: Optional[Dict] = None,
-        signed: bool = False
+        signed: bool = False,
+        max_retries: int = 3,
+        base_delay: float = 1.0
     ) -> Any:
-        """Make HTTP request to Binance API."""
+        """Make HTTP request to Binance API with exponential backoff for rate limits (R01)."""
         url = f"{self.base_url}{endpoint}"
         params = params or {}
 
@@ -148,21 +156,36 @@ class BinanceClient:
                 raise ValueError("API key and secret required for signed requests")
             params = self._sign_params(params)
 
-        try:
-            if method == "GET":
-                response = self.session.get(url, params=params, timeout=self.timeout)
-            elif method == "POST":
-                response = self.session.post(url, params=params, timeout=self.timeout)
-            elif method == "DELETE":
-                response = self.session.delete(url, params=params, timeout=self.timeout)
-            else:
-                raise ValueError(f"Unsupported method: {method}")
+        delay = base_delay
+        for attempt in range(max_retries):
+            try:
+                if method == "GET":
+                    response = self.session.get(url, params=params, timeout=self.timeout)
+                elif method == "POST":
+                    response = self.session.post(url, params=params, timeout=self.timeout)
+                elif method == "DELETE":
+                    response = self.session.delete(url, params=params, timeout=self.timeout)
+                else:
+                    raise ValueError(f"Unsupported method: {method}")
 
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as e:
-            logger.error(f"API request failed: {e}")
-            raise
+                # Handle rate limit (HTTP 429) with exponential backoff
+                if response.status_code == 429:
+                    logger.warning(f"Rate limited (429) on {endpoint}, attempt {attempt + 1}/{max_retries}, waiting {delay:.1f}s")
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+
+                response.raise_for_status()
+                return response.json()
+            except requests.exceptions.RequestException as e:
+                if attempt == max_retries - 1:
+                    logger.error(f"API request failed after {max_retries} attempts: {e}")
+                    raise
+                logger.warning(f"Request attempt {attempt + 1} failed: {e}, retrying in {delay:.1f}s")
+                time.sleep(delay)
+                delay *= 2
+
+        raise RuntimeError(f"API request failed after {max_retries} retries")
 
     def get_exchange_info(self) -> Dict:
         """Get exchange trading rules and symbol info."""
@@ -466,10 +489,57 @@ class BinanceClient:
     def _on_close(self, ws: WebSocketApp, close_status_code, close_msg):
         logger.info(f"WS closed: {close_status_code} - {close_msg}")
         self._running = False
+        # Auto-reconnect with exponential backoff unless explicitly stopped (R01)
+        if self._should_reconnect:
+            self._schedule_reconnect()
+
+    def _schedule_reconnect(self):
+        """Schedule an auto-reconnect with exponential backoff (R01)."""
+        if not self._should_reconnect:
+            return
+        # Avoid spawning multiple reconnect threads
+        if self._reconnect_thread and self._reconnect_thread.is_alive():
+            return
+        self._reconnect_thread = Thread(target=self._reconnect_loop, daemon=True)
+        self._reconnect_thread.start()
+
+    def _reconnect_loop(self):
+        """Reconnect loop with exponential backoff (R01)."""
+        while self._should_reconnect and not self._running:
+            delay = min(self._reconnect_delay * (2 ** self._reconnect_count), self._max_reconnect_delay)
+            logger.info(f"Reconnecting WebSocket in {delay:.1f}s (attempt {self._reconnect_count + 1})")
+            time.sleep(delay)
+            if not self._should_reconnect:
+                break
+            try:
+                self.start_websocket()
+                if self._running:
+                    # Resubscribe all previously registered streams after reconnect (R01)
+                    streams = list(self._callbacks.keys())
+                    if streams:
+                        logger.info(f"Resubscribing to {len(streams)} streams after reconnect")
+                        # Re-register callbacks are already in self._callbacks;
+                        # just send the SUBSCRIBE message for all known streams.
+                        self._ws.send(json.dumps({
+                            "method": "SUBSCRIBE",
+                            "params": streams,
+                            "id": int(time.time() * 1000)
+                        }))
+                    self._reconnect_count = 0
+                    self._reconnect_delay = 1.0
+                    logger.info("WebSocket reconnected and resubscribed")
+                    return
+            except Exception as e:
+                logger.error(f"Reconnect attempt {self._reconnect_count + 1} failed: {e}")
+            self._reconnect_count += 1
+        if not self._running:
+            logger.warning("WebSocket reconnection exhausted; WS is down")
 
     def _on_open(self, ws: WebSocketApp):
         logger.info("WS connected")
         self._running = True
+        self._reconnect_count = 0
+        self._reconnect_delay = 1.0
 
     def _match_stream(self, pattern: str, stream: str) -> bool:
         """Simple stream pattern matching."""
@@ -516,6 +586,7 @@ class BinanceClient:
             if self._ws and self._running:
                 return
 
+            self._should_reconnect = True
             self._ws = WebSocketApp(
                 self.ws_url,
                 on_message=self._on_message,
@@ -533,7 +604,8 @@ class BinanceClient:
                 time.sleep(0.1)
 
     def stop_websocket(self):
-        """Stop WebSocket connection."""
+        """Stop WebSocket connection (disables auto-reconnect)."""
+        self._should_reconnect = False
         with self._ws_lock:
             if self._ws:
                 self._ws.close()
