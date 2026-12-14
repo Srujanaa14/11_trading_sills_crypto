@@ -154,7 +154,16 @@ class PositionManager:
         trailing_stop: Optional[Decimal] = None,
         metadata: Optional[Dict] = None
     ) -> Position:
-        """Open a new position."""
+        """Open a new position with duplicate prevention (R05)."""
+        # R05: Duplicate prevention - check for existing open/pending/reserved positions
+        existing = self.get_positions_by_symbol(symbol)
+        for pos in existing:
+            if pos.status in (PositionStatus.OPENING, PositionStatus.OPEN):
+                if pos.side == side:
+                    raise ValueError(f"Duplicate position: {symbol} {side.value} already open/opening (id={pos.position_id})")
+                # Opposing signal policy: reject (grid strategies should handle via separate logic)
+                raise ValueError(f"Opposing position exists: {symbol} {pos.side.value} open, cannot open {side.value}")
+
         if position_id is None:
             position_id = f"{symbol}_{strategy}_{datetime.now(timezone.utc).timestamp()}"
 

@@ -587,6 +587,62 @@ class MockDataProvider(DataProvider):
         pass
 
 
+class BinanceWebSocketProvider(DataProvider):
+    """Binance WebSocket data provider - wraps BinanceClient WS streams for DataManager (R01).
+
+    Maps symbol + interval to a Binance kline stream name, registers callbacks with
+    BinanceClient, and bridges synchronous WebSocket callbacks to async DataManager
+    callbacks so live candles flow continuously with auto-reconnect (R01).
+    """
+
+    def __init__(self, client: 'BinanceClient'):
+        self.client = client
+        self._subscriptions: Dict[str, List[Callable]] = {}
+        self._started = False
+
+    async def get_klines(self, symbol: str, interval: str, start: datetime, end: datetime, limit: int = None) -> pd.DataFrame:
+        """WS provider does not serve historical klines; delegate to REST provider."""
+        return pd.DataFrame()
+
+    async def get_funding_rates(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        """WS provider does not serve funding rates; delegate to REST provider."""
+        return pd.DataFrame()
+
+    async def subscribe(self, symbol: str, interval: str, callback: Callable):
+        """Subscribe to a Binance kline stream for symbol+interval."""
+        stream = f"{symbol.lower()}@kline_{interval}"
+
+        # Ensure WebSocket is running (auto-reconnect handled by BinanceClient, R01)
+        if not self._started:
+            self.client.start_websocket()
+            self._started = True
+
+        # Store callback keyed by stream
+        if stream not in self._subscriptions:
+            self._subscriptions[stream] = []
+        self._subscriptions[stream].append(callback)
+
+        # Register a bridging callback with BinanceClient that forwards to our callbacks
+        def _bridge(payload: Dict):
+            try:
+                loop = asyncio.get_event_loop()
+                for cb in self._subscriptions.get(stream, []):
+                    asyncio.run_coroutine_threadsafe(cb(payload), loop)
+            except Exception as e:
+                logger.error(f"WS bridge error for {stream}: {e}")
+
+        self.client.subscribe([stream], _bridge)
+
+    async def unsubscribe(self, symbol: str, interval: str):
+        """Unsubscribe from a Binance kline stream."""
+        stream = f"{symbol.lower()}@kline_{interval}"
+        self._subscriptions.pop(stream, None)
+        try:
+            self.client.unsubscribe([stream])
+        except Exception as e:
+            logger.warning(f"WS unsubscribe failed for {stream}: {e}")
+
+
 class BinanceRestProvider(DataProvider):
     """Binance REST API data provider - wraps BinanceClient for DataManager."""
 

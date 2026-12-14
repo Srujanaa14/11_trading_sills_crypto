@@ -141,6 +141,9 @@ class TradingEngine:
         self.on_trade: Optional[Callable] = None
         self.on_position_change: Optional[Callable] = None
 
+        # R02: double-init guard
+        self._initialized = False
+
         # Phase 2: Event Bus and Trade State Machine
         self.event_bus: Optional[EventBus] = None
         self.trade_state_machine: Optional[TradeStateMachine] = None
@@ -155,13 +158,12 @@ class TradingEngine:
 
     async def initialize(self):
         """Initialize all components.
-
-        Single-init: create BinanceClient + SymbolUniverse once first,
-        then register data providers, risk manager, historical load, etc.
-        Order matters: client+universe before DataManager (which may register
-        BinanceRestProvider against it), then risk (with real client/universe/portfolio),
-        then historical discovery after symbol resolution.
+        R02: exactly once — returns early if already initialized.
         """
+        if self._initialized:
+            logger.warning(f"Engine '{self.config.name}' already initialized; skipping duplicate initialize()")
+            return
+
         logger.info(f"Initializing engine: {self.config.name}")
 
         # Import components locally to avoid circular imports
@@ -206,9 +208,11 @@ class TradingEngine:
             self.data_manager.register_rest_provider("mock", provider)
             self.data_manager.register_ws_provider("mock", provider)
         elif self.config.data_provider == "binance":
-            # Use Binance REST provider for historical data in paper/live mode
+            # Use Binance REST provider for historical data + WS provider for live candles (R01)
             rest_provider = BinanceRestProvider(self.binance_client)
             self.data_manager.register_rest_provider("binance", rest_provider)
+            ws_provider = BinanceWebSocketProvider(self.binance_client)
+            self.data_manager.register_ws_provider("binance_ws", ws_provider)
 
         await self.data_manager.start()
 
@@ -305,6 +309,7 @@ class TradingEngine:
         # ── Step 15: Setup signal handlers ──
         self._setup_signals()
 
+        self._initialized = True
         logger.info("Engine initialization complete")
 
     def _setup_correlation_id(self, setup) -> str:
@@ -376,9 +381,13 @@ class TradingEngine:
         try:
             logger.info(f"Entry filled: {entry_order.id} {entry_order.symbol} {entry_order.direction} @ {entry_order.filled_price}")
 
-            # Thread correlation_id from the originating setup through the
-            # whole lifecycle (Setup -> Entry -> Signal -> Risk -> Order).
-            correlation_id = self._setup_correlation_id(entry_order.setup)
+            # R03: Read correlation_id from the originating setup metadata first,
+            # persist it through the whole lifecycle (Setup -> Entry -> Signal -> Risk -> Order).
+            # Only regenerate if none was stored at detection time.
+            correlation_id = (entry_order.setup.metadata or {}).get("correlation_id")
+            if not correlation_id:
+                correlation_id = self._setup_correlation_id(entry_order.setup)
+                entry_order.setup.metadata["correlation_id"] = correlation_id
 
             # Publish EntryFilledEvent
             if self.event_bus:
@@ -431,12 +440,18 @@ class TradingEngine:
             event_type = EventType.ENTRY_CANCELLED
         else:
             event_type = EventType.ENTRY_REJECTED
+        # R03: Read correlation_id from setup metadata, regenerate only if absent
+        metadata = getattr(entry_order.setup, "metadata", None) or {}
+        correlation_id = metadata.get("correlation_id")
+        if not correlation_id:
+            correlation_id = self._setup_correlation_id(entry_order.setup)
+            metadata["correlation_id"] = correlation_id
         event = EntryTerminatedEvent(
             entry_order=entry_order,
             event_type=event_type,
             reason=reason,
             source="entry_timer",
-            correlation_id=self._setup_correlation_id(entry_order.setup),
+            correlation_id=correlation_id,
         )
         self._publish_event(event)
 
@@ -617,9 +632,25 @@ class TradingEngine:
             )
 
         except Exception as e:
+            # R02: Cleanup on failed initialization
+            self._initialized = False
             self.state = EngineState.ERROR
             self._notify_state_change()
             logger.error(f"Failed to start engine: {e}")
+            # Stop any partially started components
+            try:
+                if self.event_bus:
+                    await self.event_bus.stop()
+            except Exception:
+                pass
+            try:
+                await self.data_manager.stop()
+            except Exception:
+                pass
+            try:
+                await self.broker.disconnect()
+            except Exception:
+                pass
             if self.on_error:
                 await self.on_error(e)
             raise
@@ -839,6 +870,7 @@ class TradingEngine:
             # Use risk-approved quantity and leverage
             approved_qty = risk_result.max_quantity
             approved_leverage = risk_result.recommended_leverage
+            margin_required = risk_result.margin_required
 
             if risk_result.warnings:
                 for w in risk_result.warnings:
@@ -847,6 +879,19 @@ class TradingEngine:
             # Fallback to signal size if no risk manager
             approved_qty = float(signal.size)
             approved_leverage = 10
+            margin_required = 0
+
+        # R04: Reserve margin BEFORE submitting order (atomic reservation).
+        # Release on any failure/cancel/rejection/expiry to prevent negative/double-count.
+        margin_reserved = False
+        if self.risk_manager and hasattr(self.risk_manager, 'budget_manager') and margin_required > 0:
+            try:
+                self.risk_manager.budget_manager.reserve_margin(margin_required)
+                margin_reserved = True
+                logger.debug(f"Reserved margin {margin_required} for {signal.symbol} before order submission")
+            except Exception as e:
+                logger.warning(f"Capital reservation failed: {e}")
+                margin_reserved = False
 
         # Execute via execution engine with risk-approved params
         is_buy = "long" in signal.action.value.lower()
@@ -863,101 +908,18 @@ class TradingEngine:
             leverage=approved_leverage
         )
 
-        if result.success:
-            self.metrics["trades"] += 1
-
-            # PT11a: Capital reservation - reserve margin for this position
-            # The risk manager's check_risk already calculated margin_required
-            # We track it via the budget manager (portfolio)
-            if self.risk_manager and hasattr(self.risk_manager, 'budget_manager'):
+        if not result.success:
+            # R04: Rollback margin reservation on execution failure
+            if margin_reserved and self.risk_manager and hasattr(self.risk_manager, 'budget_manager'):
                 try:
-                    margin_required = risk_result.margin_required if 'risk_result' in locals() else 0
-                    if margin_required > 0:
-                        # Reserve capital by reducing available equity
-                        self.risk_manager.budget_manager.reserve_margin(margin_required)
+                    self.risk_manager.budget_manager.release_margin(margin_required)
+                    logger.debug(f"Released reserved margin {margin_required} after failed order for {signal.symbol}")
                 except Exception as e:
-                    logger.warning(f"Capital reservation failed: {e}")
+                    logger.warning(f"Margin release after failed order: {e}")
 
-            # PT11b: Move position-open logic outside event_bus guard
-            # Register the live position first so its close (via
-            # _on_position_closed) can be threaded back onto the same
-            # trade context with the identical correlation_id.
-            from .position_manager import PositionSide
-            position = self.position_manager.open_position(
-                symbol=signal.symbol,
-                side=PositionSide.LONG if is_buy else PositionSide.SHORT,
-                size=result.filled_quantity,
-                entry_price=result.avg_fill_price,
-                strategy=signal.strategy,
-                stop_loss=signal.stop_loss,
-                take_profit=signal.take_profit,
-                trailing_stop=signal.trailing_stop,
-                metadata={"correlation_id": correlation_id},
-            )
-
-            # PT11c: Seed fees_paid on position open with entry fees from execution result
-            if position and result.fees:
-                position.fees_paid = result.fees
-                logger.debug(f"Seeded fees_paid={result.fees} for position {position.position_id}")
-
-            # Stage D (PT13): Store reserved margin on position for accurate release
-            if position and 'risk_result' in locals() and risk_result.margin_required > 0:
-                position.reserved_margin = risk_result.margin_required
-
-            # Publish events (inside event_bus guard)
-            if self.event_bus:
-                # Event-only shadow Order: records the executed fill without
-                # touching the real OrderManager lifecycle.
-                from .order_manager import Order, OrderSide, OrderType, OrderStatus
-                order = Order(
-                    symbol=signal.symbol,
-                    side=OrderSide.BUY if is_buy else OrderSide.SELL,
-                    type=OrderType.MARKET if not signal.price else OrderType.LIMIT,
-                    quantity=Decimal(str(approved_qty)),
-                    price=signal.price,
-                    client_order_id=result.order_id,
-                    status=OrderStatus.FILLED,
-                    filled_quantity=result.filled_quantity,
-                    avg_fill_price=result.avg_fill_price,
-                    leverage=approved_leverage
-                )
-                event = OrderEvent(order=order, event_type=EventType.ORDER_FILLED, source="execution_engine", correlation_id=correlation_id)
-                self._publish_event(event)
-
-                # Also publish PositionOpenedEvent
-                position_event = PositionEvent(
-                    symbol=signal.symbol,
-                    event_type=EventType.POSITION_OPENED,
-                    side="long" if is_buy else "short",
-                    entry_price=result.avg_fill_price,
-                    quantity=result.filled_quantity,
-                    leverage=approved_leverage,
-                    source="position_manager",
-                    correlation_id=correlation_id,
-                )
-                self._publish_event(position_event)
-
-            if self.on_trade:
-                await self.on_trade(result)
-
-            self.alert_manager.info(
-                title=f"Order Filled: {signal.symbol}",
-                message=f"{signal.action.value} {result.filled_quantity} @ {result.avg_fill_price}",
-                symbol=signal.symbol,
-                strategy=signal.strategy,
-                metadata={
-                    "order_id": result.order_id,
-                    "success": result.success,
-                    "filled_quantity": str(result.filled_quantity),
-                    "avg_fill_price": str(result.avg_fill_price),
-                    "fees": str(result.fees),
-                }
-            )
-        else:
             # Publish OrderEvent for rejected/failed order
             if self.event_bus:
                 from .order_manager import Order, OrderSide, OrderType, OrderStatus
-                is_buy = "long" in signal.action.value
                 order = Order(
                     symbol=signal.symbol,
                     side=OrderSide.BUY if is_buy else OrderSide.SELL,
@@ -977,6 +939,119 @@ class TradingEngine:
                 symbol=signal.symbol,
                 strategy=signal.strategy
             )
+            return
+
+        self.metrics["trades"] += 1
+
+        # R04a: Margin was already reserved before submission; store reserved_margin on position
+        # for accurate release at close (no re-computation at close time).
+
+        # PT11b: Move position-open logic outside event_bus guard
+        # Register the live position first so its close (via
+        # _on_position_closed) can be threaded back onto the same
+        # trade context with the identical correlation_id.
+        from .position_manager import PositionSide
+        try:
+            position = self.position_manager.open_position(
+                symbol=signal.symbol,
+                side=PositionSide.LONG if is_buy else PositionSide.SHORT,
+                size=result.filled_quantity,
+                entry_price=result.avg_fill_price,
+                strategy=signal.strategy,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                trailing_stop=signal.trailing_stop,
+                metadata={"correlation_id": correlation_id},
+            )
+        except ValueError as e:
+            # R05: Duplicate/opposing guard rejected — roll back reserved margin (R04)
+            if margin_reserved and self.risk_manager and hasattr(self.risk_manager, 'budget_manager'):
+                try:
+                    self.risk_manager.budget_manager.release_margin(margin_required)
+                    logger.debug(f"Released reserved margin {margin_required} after duplicate/opposing reject for {signal.symbol}")
+                except Exception as e2:
+                    logger.warning(f"Margin release after duplicate reject: {e2}")
+            logger.info(f"Position open rejected for {signal.symbol}: {e}")
+            if self.event_bus:
+                from .order_manager import Order, OrderSide, OrderType, OrderStatus
+                order = Order(
+                    symbol=signal.symbol,
+                    side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                    type=OrderType.MARKET if not signal.price else OrderType.LIMIT,
+                    quantity=Decimal(str(approved_qty)),
+                    price=signal.price,
+                    client_order_id=result.order_id,
+                    status=OrderStatus.REJECTED,
+                    leverage=approved_leverage
+                )
+                event = OrderEvent(order=order, event_type=EventType.ORDER_REJECTED, source="execution_engine", correlation_id=correlation_id)
+                self._publish_event(event)
+            self.alert_manager.warning(
+                title=f"Position Open Rejected: {signal.symbol}",
+                message=str(e),
+                symbol=signal.symbol,
+                strategy=signal.strategy
+            )
+            return
+
+        # PT11c: Seed fees_paid on position open with entry fees from execution result
+        if position and result.fees:
+            position.fees_paid = result.fees
+            logger.debug(f"Seeded fees_paid={result.fees} for position {position.position_id}")
+
+        # Stage D (PT13): Store reserved margin on position for accurate release
+        if position and margin_required > 0:
+            position.reserved_margin = margin_required
+
+        # Publish events (inside event_bus guard)
+        if self.event_bus:
+            # Event-only shadow Order: records the executed fill without
+            # touching the real OrderManager lifecycle.
+            from .order_manager import Order, OrderSide, OrderType, OrderStatus
+            order = Order(
+                symbol=signal.symbol,
+                side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                type=OrderType.MARKET if not signal.price else OrderType.LIMIT,
+                quantity=Decimal(str(approved_qty)),
+                price=signal.price,
+                client_order_id=result.order_id,
+                status=OrderStatus.FILLED,
+                filled_quantity=result.filled_quantity,
+                avg_fill_price=result.avg_fill_price,
+                leverage=approved_leverage
+            )
+            event = OrderEvent(order=order, event_type=EventType.ORDER_FILLED, source="execution_engine", correlation_id=correlation_id)
+            self._publish_event(event)
+
+            # Also publish PositionOpenedEvent
+            position_event = PositionEvent(
+                symbol=signal.symbol,
+                event_type=EventType.POSITION_OPENED,
+                side="long" if is_buy else "short",
+                entry_price=result.avg_fill_price,
+                quantity=result.filled_quantity,
+                leverage=approved_leverage,
+                source="position_manager",
+                correlation_id=correlation_id,
+            )
+            self._publish_event(position_event)
+
+        if self.on_trade:
+            await self.on_trade(result)
+
+        self.alert_manager.info(
+            title=f"Order Filled: {signal.symbol}",
+            message=f"{signal.action.value} {result.filled_quantity} @ {result.avg_fill_price}",
+            symbol=signal.symbol,
+            strategy=signal.strategy,
+            metadata={
+                "order_id": result.order_id,
+                "success": result.success,
+                "filled_quantity": str(result.filled_quantity),
+                "avg_fill_price": str(result.avg_fill_price),
+                "fees": str(result.fees),
+            }
+        )
 
     async def _on_strategy_signal(self, signal: Signal):
         """Callback for strategy signals."""

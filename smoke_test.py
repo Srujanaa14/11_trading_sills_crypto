@@ -276,8 +276,9 @@ def test_funding_settlement():
     pos_long.funding_last_applied = last_applied
 
     # SHORT: rate +0.0001 (short receives) -> funding_paid decreases
+    # R05: one live position per symbol — use a different symbol (funding sign is identical).
     pos_short = pm.open_position(
-        symbol="BTC/USDT:USDT",
+        symbol="ETH/USDT:USDT",
         side=PositionSide.SHORT,
         size=Decimal("1.0"),
         entry_price=Decimal("100000"),

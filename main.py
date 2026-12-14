@@ -162,9 +162,13 @@ class Bot2:
         self.operations = None
         self.cli = None
         self.running = False
+        self._initialized = False  # R02: double-init guard
 
     async def initialize(self, config_path: str = None):
-        """Initialize all components."""
+        """Initialize all components (exactly once)."""
+        if self._initialized:
+            self.logger.warning("Bot2 already initialized; skipping duplicate initialize()")
+            return
         # 1. Configuration
         self.config_manager = init_config(
             config_dir=config_path or "config",
@@ -251,6 +255,7 @@ class Bot2:
         self.cli = CLI(self.engine, self.config_manager)
 
         self.logger.info("Bot2 initialized successfully")
+        self._initialized = True
 
     async def start(self):
         """Start the trading engine."""
