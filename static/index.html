@@ -75,15 +75,37 @@ function Backtest({meta}){
       <div><label>Pair</label><select value={f.symbol} onChange={e=>set("symbol",e.target.value)}>{meta.symbols.map(s=><option key={s}>{s}</option>)}</select></div>
       <div><label>Years</label><input type="number" step="0.5" min="0.25" max="2" value={f.years} onChange={e=>set("years",+e.target.value)}/></div>
       <div><label>Capital $</label><input type="number" value={f.capital} onChange={e=>set("capital",+e.target.value)}/></div>
-      <div><label>Max leverage</label><input type="number" value={f.leverage} onChange={e=>set("leverage",+e.target.value)}/></div>
+      <div><label>Max leverage</label><input type="number" max="10" min="1" step="1" value={f.leverage} onChange={e=>set("leverage",Math.min(10,Math.max(1,+e.target.value||1)))}/></div>
       <div><label>Risk / stop-out</label><input type="number" step="0.005" value={f.risk} onChange={e=>set("risk",+e.target.value)}/></div>
       <button className="pri" onClick={run} disabled={busy}>{busy?"Running…":"Run backtest"}</button></div></div>
     {r&&r.synthetic&&<div className="warn">Binance data was unreachable, so this ran on SYNTHETIC candles. Results are not real.</div>}
     {r&&r.final!=null&&<div className="two"><div className="card"><div className="mut">{r.model} · {r.symbol} · {r.bars} hourly bars</div><Equity data={r.equity} cap={f.capital}/></div>
       <div className="card"><div className="mut">Return</div><div className={"kpi "+(r.ret>=0?"pos":"neg")}>{(r.ret*100).toFixed(1)}%</div>
-        <div className="mut">Profit</div><div className={"kpi "+(r.ret>=0?"pos":"neg")}>{money(r.final-f.capital)}</div>
+        <div className="mut">Final capital</div><div className={"kpi "+(r.ret>=0?"pos":"neg")}>{money(r.final)}</div>
         <div className="mut">Max drawdown</div><div className="kpi">{(r.max_dd*100).toFixed(1)}%</div>
-        <div className="tiny mut" style={{marginTop:8}}>Fees {money(r.fees)} · grid round trips {r.grid_rt} · grid stops {r.grid_stops} · trend trades {r.trend_trades} · buy&hold {(r.bh*100).toFixed(0)}%{r.liq?" · LIQUIDATED":""}</div></div></div>}
+        <div className="mut">Strategy P&L (grid / trend)</div><div className="tiny mut" style={{marginTop:4}}>{money(r.grid_pnl)} / {money(r.trend_pnl)}</div>
+        <div className="mut" style={{marginTop:8}}>Fees {money(r.fees)} · funding {money(r.funding_paid)} · grid RT {r.grid_rt} / stops {r.grid_stops} · trend {r.trend_trades} trades · {(r.trend_winrate||0).toFixed(1)}% WR · buy&hold {(r.bh*100).toFixed(0)}%{r.liq?" · LIQUIDATED":""}</div></div></div>}
+  </div>;
+}
+
+function Positions(){
+  const [ps,setPs]=useState({positions:[],aggregates:{}});
+  useEffect(()=>{api("/api/positions").then(setPs);const t=setInterval(()=>api("/api/positions").then(setPs),30000);return()=>clearInterval(t)},[]);
+  const P=p=>p>=0?money(p):money(p);
+  return <div className="card"><div className="mut" style={{marginBottom:8}}>Open paper-trading positions (from PositionManager)</div>
+    <div className="mut tiny" style={{marginBottom:8}}>Unrealized {money(ps.aggregates.total_unrealized_pnl||0)} · Realized {money(ps.aggregates.total_realized_pnl||0)} · Fees {money(ps.aggregates.total_fees_paid||0)} · Funding {money(ps.aggregates.total_funding_paid||0)}</div>
+    {ps.positions.length===0&&<div className="mut" style={{padding:12}}>No open paper positions.</div>}
+    {ps.positions.map(p=>(
+      <div key={p.position_id} className="row" style={{padding:"8px 0",borderBottom:"1px solid var(--line)",fontSize:13}}>
+        <div style={{display:"flex",flexDirection:"column"}}>
+          <div className="sym">{p.symbol.replace("USDT","")}</div><div className="mut">{p.strategy} · {p.side}</div>
+        </div>
+        <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:2}}>
+          <div>entry {fmt(p.entry_price)}</div>
+          <div className={p.unrealized_pnl>=0?"pos":"neg"}>{P(p.unrealized_pnl)}</div>
+        </div>
+      </div>
+    ))}
   </div>;
 }
 
@@ -97,13 +119,14 @@ function App(){
   const st=live.states.find(s=>s.symbol===sym);
   return <div>
     <header><span className="logo">◆ FUTURES ALGO BOT</span>
-      <nav>{[["dash","Dashboard"],["bt","Backtest"],["live","Live chart"]].map(([k,n])=><button key={k} className={tab===k?"on":""} onClick={()=>setTab(k)}>{n}</button>)}</nav>
+      <nav>{[["dash","Dashboard"],["bt","Backtest"],["pos","Positions"],["live","Live chart"]].map(([k,n])=><button key={k} className={tab===k?"on":""} onClick={()=>setTab(k)}>{n}</button>)}</nav>
       <span className="sp"/><span className="mut">mode: {live.bot.mode||"paper"} (signals only)</span>
       <button className="pri" onClick={toggle}>{live.bot.running?"Stop auto-refresh":"Start live scan"}</button></header>
     <main>
       {live.states.some(s=>s.synthetic)&&<div className="warn">Some live data is SYNTHETIC (Binance unreachable from this machine).</div>}
       {tab==="dash"&&<Dashboard states={live.states} pick={pick}/>}
       {tab==="bt"&&<Backtest meta={meta}/>}
+      {tab==="pos"&&<Positions meta={meta}/>}
       {tab==="live"&&<div className="two"><div className="card"><div className="row" style={{marginBottom:8}}>
           <select style={{width:180}} value={sym} onChange={e=>setSym(e.target.value)}>{meta.symbols.map(s=><option key={s}>{s}</option>)}</select></div><TV sym={sym}/></div>
         <div className="card">{st&&!st.error?<div className="tiny"><div className="row"><b>{sym}</b><span className={"badge "+st.regime}>{st.regime}</span></div>
