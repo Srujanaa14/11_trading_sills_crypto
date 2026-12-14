@@ -622,11 +622,15 @@ class BinanceWebSocketProvider(DataProvider):
             self._subscriptions[stream] = []
         self._subscriptions[stream].append(callback)
 
+        # Capture the owning asyncio loop before entering the WebSocket thread.
+        loop = asyncio.get_running_loop()
+
         # Register a bridging callback with BinanceClient that forwards to our callbacks
         def _bridge(payload: Dict):
             try:
-                loop = asyncio.get_event_loop()
-                for cb in self._subscriptions.get(stream, []):
+                if loop.is_closed():
+                    return
+                for cb in list(self._subscriptions.get(stream, [])):
                     asyncio.run_coroutine_threadsafe(cb(payload), loop)
             except Exception as e:
                 logger.error(f"WS bridge error for {stream}: {e}")
