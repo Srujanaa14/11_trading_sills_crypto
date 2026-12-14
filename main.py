@@ -230,7 +230,7 @@ class Bot2:
 
         # 9. Add Strategies
         strategies_cfg = config.get("strategies", {})
-        engine_symbols = engine_cfg.get("symbols", ["BTCUSDT"])
+        engine_symbols = self.engine.config.symbols
         for name, strat_cfg in strategies_cfg.items():
             if strat_cfg.get("enabled", False):
                 strat_symbols = strat_cfg.get("symbols", [])
