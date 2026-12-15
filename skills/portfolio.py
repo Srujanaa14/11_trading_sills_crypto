@@ -126,9 +126,18 @@ class PortfolioManager:
         if not self.broker:
             return
 
-        # Paper/mock mode: skip clobbering local margin reservations
+        # Paper/mock mode: skip clobbering local margin reservations.
+        # Seed the balance from the broker exactly once (first sync, before any
+        # reservation exists) so equity is non-zero; later syncs must not
+        # clobber the local free/locked margin split.
         broker_name = type(self.broker).__name__
         if broker_name == "MockBroker":
+            if self.base_currency not in self.balances:
+                initial = Decimal(str(getattr(self.broker, "initial_balance", "0")))
+                self.update_balance(self.base_currency, initial, Decimal("0"))
+                logger.info(
+                    f"Seeded paper balance from MockBroker: {initial} {self.base_currency}"
+                )
             return
 
         try:

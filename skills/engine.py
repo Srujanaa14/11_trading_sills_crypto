@@ -167,7 +167,7 @@ class TradingEngine:
         logger.info(f"Initializing engine: {self.config.name}")
 
         # Import components locally to avoid circular imports
-        from .data_manager import DataManager, MockDataProvider, DataFrequency, BinanceRestProvider
+        from .data_manager import DataManager, MockDataProvider, DataFrequency, BinanceRestProvider, BinanceWebSocketProvider
         from .position_manager import PositionManager
         from .order_manager import OrderManager
         from .portfolio import PortfolioManager
