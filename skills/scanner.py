@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from data.regime import Regime, RegimeDetector, RegimeConfig
 from data.symbols import SymbolUniverse, SymbolInfo
@@ -205,21 +205,25 @@ class RegimeGatedScanner:
             logger.error(f"Failed to fetch data for {symbol}: {e}")
             return pd.DataFrame()
 
-    def scan_symbol(self, symbol: str) -> List[TradeSetup]:
-        """Scan a single symbol for setups with detailed rejection diagnostics."""
+    def scan_symbol(self, symbol: str) -> tuple[List[TradeSetup], bool]:
+        """Scan a single symbol for setups with detailed rejection diagnostics.
+
+        Returns (setups, had_data) where had_data indicates whether valid
+        market data was successfully fetched and processed for the symbol.
+        """
         setups = []
 
         # Fetch data
         df = self.fetch_data(symbol)
         if df.empty or len(df) < 150:
             logger.debug(f"[{symbol}] Rejected: insufficient data ({len(df)} bars < 150)")
-            return setups
+            return setups, False
 
         # Get symbol info
         info = self.universe.get_info(symbol)
         if not info:
             logger.debug(f"[{symbol}] Rejected: no symbol info from universe")
-            return setups
+            return setups, False
 
         # Current bar
         last = df.iloc[-1]
@@ -238,13 +242,13 @@ class RegimeGatedScanner:
         # Skip if ATR too low (dead market)
         if atr / close < self.config.min_atr_pct:
             logger.debug(f"[{symbol}] Rejected: ATR too low (atr={atr:.6f}, close={close:.6f}, ratio={atr/close:.6f} < min_atr_pct={self.config.min_atr_pct})")
-            return setups
+            return setups, False
 
         # Check spread
         spread_pct = (info.ask_price - info.bid_price) / info.last_price if info.ask_price > 0 else 0
         if spread_pct > self.config.max_spread_pct:
             logger.debug(f"[{symbol}] Rejected: spread too wide (spread={spread_pct:.6f} > max_spread_pct={self.config.max_spread_pct}, bid={info.bid_price:.6f}, ask={info.ask_price:.6f})")
-            return setups
+            return setups, False
 
         logger.debug(f"[{symbol}] Passed basic filters: regime={regime.name_str}, atr_pct={atr/close:.6f}, spread_pct={spread_pct:.6f}")
 
@@ -269,7 +273,7 @@ class RegimeGatedScanner:
         else:
             logger.debug(f"[{symbol}] Rejected: regime={regime.name_str} has no setups (RANGE/TREND/NEUTRAL only) direction={regime.direction}")
 
-        return setups
+        return setups, True
 
     def _detect_grid_setup(
         self,
@@ -586,20 +590,20 @@ class RegimeGatedScanner:
 
         for symbol in targets:
             try:
-                setups = self.scan_symbol(symbol)
-                if setups:
+                setups, had_data = self.scan_symbol(symbol)
+                if had_data:
                     diag["symbols_with_data"] += 1
+                if setups:
                     for s in setups:
                         diag["setups_generated"] += 1
                         # Count by regime
                         regime_name = s.regime.name_str if hasattr(s.regime, 'name_str') else str(s.regime)
                         if regime_name in diag["regimes"]:
                             diag["regimes"][regime_name] += 1
-                        all_setups.extend(setups)
+                    all_setups.extend(setups)
                 else:
                     # Check why no setups - scan_symbol logs DEBUG rejections
-                    # We track as a generic "other" rejection for now
-                    diag["setups_rejected"] += 1
+                    pass
             except Exception as e:
                 diag["api_errors"] += 1
                 logger.error(f"Error scanning {symbol}: {e}")

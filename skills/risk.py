@@ -598,7 +598,11 @@ class FuturesRiskManager:
                 amt = pos.get("positionAmt")
             if amt is not None and float(amt) != 0:
                 violations.append({"type": "max_open_positions", "symbol": sym})
-        if equity <= 0:
+        # Only flag insufficient equity when positions are actually open.
+        # With zero positions and zero equity there is nothing at risk, and
+        # warning on every bar just floods the log (observed in paper mode
+        # before the portfolio balance was seeded).
+        if equity <= 0 and positions:
             violations.append({"type": "insufficient_equity", "symbol": "Portfolio"})
         return violations
 
