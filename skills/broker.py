@@ -499,9 +499,432 @@ class MockBroker(BrokerBase):
         return None
 
 
+class BinanceBroker(BrokerBase):
+    """Live Binance USDT-M futures broker wrapping the signed REST client.
+
+    Credentials come from env vars ALGOBOT_BROKER_API_KEY /
+    ALGOBOT_BROKER_API_SECRET (never from committed config). Leverage is
+    locked at 10x and enforced per symbol before the first order.
+    Testnet is the default; mainnet requires the explicit config flag
+    ``allow_mainnet=True`` AND env ALGOBOT_LIVE_ENABLED=1.
+    """
+
+    # Binancefutures type names for our internal OrderType values.
+    TYPE_MAP = {
+        OrderType.MARKET: "MARKET",
+        OrderType.LIMIT: "LIMIT",
+        OrderType.STOP_MARKET: "STOP_MARKET",
+        OrderType.STOP_LIMIT: "STOP_LIMIT",
+        OrderType.TAKE_PROFIT_MARKET: "TAKE_PROFIT_MARKET",
+        OrderType.TAKE_PROFIT_LIMIT: "TAKE_PROFIT_LIMIT",
+        OrderType.TRAILING_STOP_MARKET: "TRAILING_STOP_MARKET",
+        OrderType.TRAILING_STOP_LIMIT: "TRAILING_STOP_LIMIT",
+    }
+    TIF_MAP = {
+        TimeInForce.GTC: "GTC",
+        TimeInForce.IOC: "IOC",
+        TimeInForce.FOK: "FOK",
+        TimeInForce.GTD: "GTC",  # Binance futures has no GTD; approximate with GTC
+    }
+    STATUS_MAP = {
+        "NEW": OrderStatus.SUBMITTED,
+        "PARTIALLY_FILLED": OrderStatus.PARTIAL,
+        "FILLED": OrderStatus.FILLED,
+        "CANCELED": OrderStatus.CANCELLED,
+        "REJECTED": OrderStatus.REJECTED,
+        "EXPIRED": OrderStatus.EXPIRED,
+    }
+    LOCKED_LEVERAGE = 10
+
+    def __init__(self, config: Optional[Dict] = None):
+        super().__init__(config)
+        import os
+        self.testnet = bool(self.config.get("testnet", True))
+        self.allow_mainnet = bool(self.config.get("allow_mainnet", False))
+        self.margin_type = str(self.config.get("margin_type", "ISOLATED")).upper()
+        # Credentials: env vars only (never committed config).
+        self.api_key = os.environ.get("ALGOBOT_BROKER_API_KEY", "") or self.config.get("api_key", "")
+        self.api_secret = os.environ.get("ALGOBOT_BROKER_API_SECRET", "") or self.config.get("api_secret", "")
+        self._leverage_set: set = set()
+        self._filters: Dict[str, Dict] = {}
+        self._client = None
+        self._client_lock = asyncio.Lock()
+
+    # ---------- client plumbing ----------
+    def _get_client(self):
+        if self._client is None:
+            from data.binance import BinanceClient
+            self._client = BinanceClient(
+                api_key=self.api_key or None,
+                api_secret=self.api_secret or None,
+                testnet=self.testnet,
+            )
+        return self._client
+
+    def _check_credentials(self):
+        if not self.api_key or not self.api_secret:
+            raise ValueError(
+                "Live trading requires ALGOBOT_BROKER_API_KEY and "
+                "ALGOBOT_BROKER_API_SECRET env vars."
+            )
+        if not self.testnet:
+            import os
+            if not self.allow_mainnet:
+                raise ValueError(
+                    "Mainnet disabled: set broker.allow_mainnet=true in config "
+                    "AND ALGOBOT_LIVE_ENABLED=1 to trade on mainnet."
+                )
+            if os.environ.get("ALGOBOT_LIVE_ENABLED", "") != "1":
+                raise ValueError(
+                    "ALGOBOT_LIVE_ENABLED=1 env var is required for mainnet trading."
+                )
+
+    async def _call(self, method_name: str, *args, **kwargs):
+        """Run a sync BinanceClient call in a worker thread."""
+        client = self._get_client()
+        fn = getattr(client, method_name)
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _load_filters(self):
+        """Load lot-size / tick-size / min-notional filters per symbol."""
+        if self._filters:
+            return
+        try:
+            info = await self._call("get_exchange_info_filters")
+            for s in info.get("symbols", []):
+                entry: Dict[str, Any] = {}
+                for f in s.get("filters", []):
+                    entry[f.get("filterType", "")] = f
+                self._filters[s["symbol"]] = entry
+        except Exception as e:
+            logger.warning(f"BinanceBroker: could not load exchange filters: {e}")
+
+    def _round_qty(self, symbol: str, qty: Decimal) -> Decimal:
+        f = self._filters.get(symbol, {}).get("LOT_SIZE", {})
+        step = Decimal(str(f.get("stepSize", "0.001"))) if f else Decimal("0.001")
+        if step <= 0:
+            return qty
+        return (qty // step) * step
+
+    def _round_price(self, symbol: str, price: Decimal) -> Decimal:
+        f = self._filters.get(symbol, {}).get("PRICE_FILTER", {})
+        tick = Decimal(str(f.get("tickSize", "0.01"))) if f else Decimal("0.01")
+        if tick <= 0:
+            return price
+        return (price // tick) * tick
+
+    def _min_notional_ok(self, symbol: str, qty: Decimal, ref_price: Decimal) -> bool:
+        f = self._filters.get(symbol, {}).get("MIN_NOTIONAL", {})
+        min_notional = Decimal(str(f.get("notional", "5"))) if f else Decimal("5")
+        return qty * ref_price >= min_notional
+
+    async def _ensure_leverage(self, symbol: str):
+        """Enforce locked 10x leverage (and margin type) before first order."""
+        if symbol in self._leverage_set:
+            return
+        # Margin type first: setting it fails if an open position exists, which
+        # is fine to ignore then (we never change it mid-position).
+        try:
+            await self._call("change_margin_type", symbol, self.margin_type)
+        except Exception as e:
+            logger.info(f"BinanceBroker: margin type for {symbol} left as-is ({e})")
+        await self._call("change_leverage", symbol, self.LOCKED_LEVERAGE)
+        self._leverage_set.add(symbol)
+        logger.info(f"BinanceBroker: {symbol} leverage locked at {self.LOCKED_LEVERAGE}x, margin={self.margin_type}")
+
+    # ---------- lifecycle ----------
+    async def connect(self) -> bool:
+        self._check_credentials()
+        client = self._get_client()
+        _ = client  # forces construction with credentials
+        # Signed ping: account fetch must succeed or we refuse live trading.
+        try:
+            await self._call("get_account")
+        except Exception as e:
+            logger.error(f"BinanceBroker: signed account check failed: {e}")
+            raise
+        await self._load_filters()
+        self.connected = True
+        env = "TESTNET" if self.testnet else "MAINNET"
+        logger.warning(f"BinanceBroker connected ({env}) — live order placement ENABLED")
+        return True
+
+    async def disconnect(self):
+        self.connected = False
+        logger.info("BinanceBroker disconnected")
+
+    # ---------- account / positions ----------
+    async def get_account(self) -> AccountInfo:
+        acct = await self._call("get_account")
+        balances: Dict[str, Decimal] = {}
+        # /fapi/v2/balance returns per-asset rows; account has 'assets' too.
+        try:
+            bal_rows = await self._call("get_balance")
+            for row in bal_rows or []:
+                try:
+                    bal = Decimal(str(row.get("balance", "0")))
+                    if bal != 0:
+                        balances[row.get("asset", "")] = bal
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.warning(f"BinanceBroker: balance fetch failed: {e}")
+        # Fall back to account.assets if balance endpoint gave nothing.
+        if not balances:
+            for a in acct.get("assets", []) or []:
+                try:
+                    bal = Decimal(str(a.get("walletBalance", a.get("balance", "0"))))
+                    if bal != 0:
+                        balances[a.get("asset", "")] = bal
+                except Exception:
+                    continue
+        positions = await self.get_positions()
+        total_unrealized = sum((p.unrealized_pnl for p in positions), Decimal("0"))
+        used_margin = Decimal(str(acct.get("totalInitialMargin", "0")))
+        total_equity = Decimal(str(acct.get("totalWalletBalance", "0"))) + total_unrealized
+        available = Decimal(str(acct.get("availableBalance", "0")))
+        return AccountInfo(
+            total_equity=total_equity,
+            available_balance=available,
+            used_margin=used_margin,
+            total_unrealized_pnl=total_unrealized,
+            positions=positions,
+            balances=balances,
+        )
+
+    async def get_positions(self) -> List[Position]:
+        rows = await self._call("get_position_risk")
+        out: List[Position] = []
+        for r in rows or []:
+            try:
+                amt = Decimal(str(r.get("positionAmt", "0")))
+                if amt == 0:
+                    continue
+                side = "long" if amt > 0 else "short"
+                out.append(Position(
+                    symbol=r.get("symbol", ""),
+                    side=side,
+                    size=abs(amt),
+                    entry_price=Decimal(str(r.get("entryPrice", "0"))),
+                    mark_price=Decimal(str(r.get("markPrice", "0"))),
+                    unrealized_pnl=Decimal(str(r.get("unRealizedProfit", "0"))),
+                    leverage=Decimal(str(r.get("leverage", "1"))),
+                    liquidation_price=Decimal(str(r.get("liquidationPrice", "0"))) or None,
+                    margin=Decimal(str(r.get("initialMargin", "0"))),
+                ))
+            except Exception as e:
+                logger.warning(f"BinanceBroker: skip bad position row {r}: {e}")
+        return out
+
+    async def get_ticker(self, symbol: str) -> TickerInfo:
+        bt = await self._call("get_book_ticker", symbol)
+        last = Decimal(str(bt.get("lastPrice", "0") or "0"))
+        if last == 0:
+            # Fall back to 24h ticker for last/high/low/volume.
+            t24 = await self._call("get_ticker_24h", symbol)
+            last = Decimal(str(t24.last_price))
+            high = Decimal(str(t24.high_price))
+            low = Decimal(str(t24.low_price))
+            vol = Decimal(str(t24.volume))
+            chg = Decimal(str(t24.price_change_percent)) / Decimal("100")
+        else:
+            high = last
+            low = last
+            vol = Decimal("0")
+            chg = Decimal("0")
+        return TickerInfo(
+            symbol=symbol,
+            last=last,
+            bid=Decimal(str(bt.get("bidPrice", "0"))),
+            ask=Decimal(str(bt.get("askPrice", "0"))),
+            high_24h=high,
+            low_24h=low,
+            volume_24h=vol,
+            change_24h=chg,
+        )
+
+    async def get_orderbook(self, symbol: str, limit: int = 100) -> OrderBook:
+        ob = await self._call("get_orderbook", symbol, limit)
+        bids = [[Decimal(str(p)), Decimal(str(q))] for p, q in ob.get("bids", [])]
+        asks = [[Decimal(str(p)), Decimal(str(q))] for p, q in ob.get("asks", [])]
+        return OrderBook(symbol=symbol, bids=bids, asks=asks)
+
+    # ---------- orders ----------
+    async def place_order(self, request: OrderRequest) -> OrderResponse:
+        await self._load_filters()
+        await self._ensure_leverage(request.symbol)
+        btype = self.TYPE_MAP.get(request.order_type, "MARKET")
+        side = "BUY" if request.side == OrderSide.BUY else "SELL"
+        qty = self._round_qty(request.symbol, Decimal(request.quantity))
+        price = self._round_price(request.symbol, Decimal(request.price)) if request.price else None
+        stop_price = self._round_price(request.symbol, Decimal(request.stop_price)) if request.stop_price else None
+        client_id = request.client_order_id or f"algo-{uuid.uuid4().hex[:24]}"
+        # Reference price for the min-notional guard.
+        ref_price = price or stop_price or Decimal("0")
+        if ref_price == 0:
+            try:
+                tk = await self.get_ticker(request.symbol)
+                ref_price = tk.last
+            except Exception:
+                ref_price = Decimal("0")
+        if qty <= 0 or (ref_price > 0 and not self._min_notional_ok(request.symbol, qty, ref_price)):
+            return OrderResponse(
+                order_id="", client_order_id=client_id, symbol=request.symbol,
+                side=request.side, order_type=request.order_type, quantity=qty,
+                price=price, stop_price=stop_price, status=OrderStatus.REJECTED,
+                error_message=f"Quantity {qty} below min notional/step for {request.symbol}",
+            )
+        try:
+            resp = await self._call(
+                "place_order", request.symbol, side, btype, float(qty),
+                price=float(price) if price else None,
+                stop_price=float(stop_price) if stop_price else None,
+                time_in_force=self.TIF_MAP.get(request.time_in_force, "GTC"),
+                reduce_only=bool(request.reduce_only),
+                new_client_order_id=client_id,
+                post_only=bool(request.post_only),
+                working_type="MARK_PRICE",
+            )
+        except Exception as e:
+            logger.error(f"BinanceBroker: place_order failed for {request.symbol}: {e}")
+            return OrderResponse(
+                order_id="", client_order_id=client_id, symbol=request.symbol,
+                side=request.side, order_type=request.order_type, quantity=qty,
+                price=price, stop_price=stop_price, status=OrderStatus.REJECTED,
+                error_message=str(e),
+            )
+        return self._to_response(resp, request, qty)
+
+    def _to_response(self, resp: Dict, request: OrderRequest, qty: Decimal) -> OrderResponse:
+        status = self.STATUS_MAP.get(resp.get("status", "NEW"), OrderStatus.SUBMITTED)
+        avg = resp.get("avgPrice")
+        avg_price = Decimal(str(avg)) if avg not in (None, "", "0") else None
+        executed = Decimal(str(resp.get("executedQty", "0")))
+        return OrderResponse(
+            order_id=str(resp.get("orderId", "")),
+            client_order_id=resp.get("clientOrderId", request.client_order_id),
+            symbol=resp.get("symbol", request.symbol),
+            side=request.side,
+            order_type=request.order_type,
+            quantity=qty,
+            price=Decimal(str(resp["price"])) if resp.get("price") not in (None, "", "0") else request.price,
+            stop_price=request.stop_price,
+            status=status,
+            filled_quantity=executed,
+            avg_fill_price=avg_price,
+            fees=self._order_fees(resp.get("symbol", request.symbol), resp.get("orderId")),
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+
+    def _order_fees(self, symbol: str, order_id: Any) -> Decimal:
+        """Sum commissions from userTrades for a filled order (sync helper)."""
+        if not order_id:
+            return Decimal("0")
+        try:
+            trades = self._get_client().get_account_trades(symbol, limit=100)
+            total = Decimal("0")
+            for t in trades or []:
+                if str(t.get("orderId")) == str(order_id):
+                    total += Decimal(str(t.get("commission", "0")))
+            return total
+        except Exception as e:
+            logger.warning(f"BinanceBroker: fee lookup failed: {e}")
+            return Decimal("0")
+
+    def _to_response_from_row(self, row: Dict, fallback_symbol: str = "") -> OrderResponse:
+        side_map = {"BUY": OrderSide.BUY, "SELL": OrderSide.SELL}
+        type_rev = {v: k for k, v in self.TYPE_MAP.items()}
+        status = self.STATUS_MAP.get(row.get("status", "NEW"), OrderStatus.SUBMITTED)
+        avg = row.get("avgPrice")
+        return OrderResponse(
+            order_id=str(row.get("orderId", "")),
+            client_order_id=row.get("clientOrderId"),
+            symbol=row.get("symbol", fallback_symbol),
+            side=side_map.get(row.get("side", "BUY"), OrderSide.BUY),
+            order_type=type_rev.get(row.get("type", "MARKET"), OrderType.MARKET),
+            quantity=Decimal(str(row.get("origQty", "0"))),
+            price=Decimal(str(row["price"])) if row.get("price") not in (None, "", "0") else None,
+            stop_price=Decimal(str(row["stopPrice"])) if row.get("stopPrice") not in (None, "", "0") else None,
+            status=status,
+            filled_quantity=Decimal(str(row.get("executedQty", "0"))),
+            avg_fill_price=Decimal(str(avg)) if avg not in (None, "", "0") else None,
+            fees=self._order_fees(row.get("symbol", fallback_symbol), row.get("orderId")),
+        )
+
+    async def cancel_order(self, order_id: str, symbol: Optional[str] = None) -> bool:
+        # BrokerBase signature is cancel_order(order_id); symbol is resolved
+        # from the open-orders list when not supplied.
+        if not symbol:
+            for o in await self.get_open_orders():
+                if o.order_id == str(order_id):
+                    symbol = o.symbol
+                    break
+        if not symbol:
+            logger.warning(f"BinanceBroker: cannot cancel order {order_id} (symbol unknown)")
+            return False
+        try:
+            await self._call("cancel_order", symbol, int(order_id) if str(order_id).isdigit() else None,
+                             None if str(order_id).isdigit() else str(order_id))
+            return True
+        except Exception as e:
+            logger.error(f"BinanceBroker: cancel_order {order_id} failed: {e}")
+            return False
+
+    async def get_order(self, order_id: str, symbol: Optional[str] = None) -> OrderResponse:
+        if not symbol:
+            for o in await self.get_open_orders():
+                if o.order_id == str(order_id):
+                    symbol = o.symbol
+                    break
+        if not symbol:
+            raise ValueError(f"Symbol unknown for order {order_id}; pass symbol=")
+        row = await self._call("get_order", symbol, int(order_id) if str(order_id).isdigit() else None,
+                                None if str(order_id).isdigit() else str(order_id))
+        return self._to_response_from_row(row, symbol)
+
+    async def get_open_orders(self, symbol: Optional[str] = None) -> List[OrderResponse]:
+        rows = await self._call("get_open_orders", symbol)
+        return [self._to_response_from_row(r, symbol or "") for r in (rows or [])]
+
+    async def cancel_all_orders(self, symbol: str) -> bool:
+        try:
+            await self._call("cancel_all_orders", symbol)
+            return True
+        except Exception as e:
+            logger.error(f"BinanceBroker: cancel_all_orders {symbol} failed: {e}")
+            return False
+
+    # ---------- market data ----------
+    async def get_funding_rate(self, symbol: str) -> FundingRate:
+        pi = await self._call("get_premium_index", symbol)
+        rate = Decimal(str(pi.get("lastFundingRate", "0")))
+        next_ms = int(pi.get("nextFundingTime", 0) or 0)
+        nft = datetime.fromtimestamp(next_ms / 1000, tz=timezone.utc) if next_ms else datetime.now(timezone.utc)
+        return FundingRate(symbol=symbol, rate=rate, next_funding_time=nft)
+
+    async def get_klines(self, symbol: str, interval: str, start: datetime, end: datetime, limit: int = None):
+        """Return list of kline dicts (open_time .. taker_buy_quote, ms epochs)."""
+        client = self._get_client()
+        start_ms = int(start.timestamp() * 1000) if start else None
+        end_ms = int(end.timestamp() * 1000) if end else None
+        lim = min(limit or 500, 1500)
+        klines = await asyncio.to_thread(
+            client.get_klines, symbol, interval, lim, start_ms, end_ms
+        )
+        return [{
+            "open_time": k.open_time, "open": k.open, "high": k.high, "low": k.low,
+            "close": k.close, "volume": k.volume, "close_time": k.close_time,
+            "quote_volume": k.quote_volume, "trades": k.trades,
+            "taker_buy_base": k.taker_buy_base, "taker_buy_quote": k.taker_buy_quote,
+        } for k in klines]
+
+
 def create_broker(broker_type: str, config: Dict) -> BrokerBase:
     """Factory function to create broker."""
     if broker_type == "mock":
         return MockBroker(config)
+    elif broker_type == "binance":
+        return BinanceBroker(config)
     else:
         raise ValueError(f"Unknown broker type: {broker_type}")

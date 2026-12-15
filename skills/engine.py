@@ -26,6 +26,7 @@ from .event_bus import EventBus
 from .trade_state import TradeStateMachine
 from data.binance import BinanceClient
 from data.symbols import SymbolUniverse
+from .broker import create_broker
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,14 @@ class EngineConfig:
     # Persistence
     state_file: str = "engine_state.json"
     save_state_interval_sec: int = 300
+
+    # Broker
+    broker_type: str = "mock"  # "mock" | "binance"
+    broker_config: Dict = field(default_factory=dict)  # env-var credentials, testnet default, leverage lock
+    broker_instance: Optional[Any] = None  # shared broker instance from Bot2 (single broker across app)
+    # LIVE stop behavior: False (default) = cancel orders, leave positions open on the
+    # exchange, and warn loudly. True = place reduce-only market orders to close everything.
+    close_all_on_stop: bool = False
 
 
 class TradingEngine:
@@ -219,14 +228,20 @@ class TradingEngine:
         # ── Step 4: Load historical data for strategies (after symbols resolved) ──
         await self._load_historical_data()
 
-        # ── Step 5: Broker (mock for paper/backtest) ──
-        if self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
+        # ── Step 5: Broker ──
+        if self.config.broker_instance is not None:
+            # Shared broker instance from caller (e.g. main.py Bot2) — single connection
+            self.broker = self.config.broker_instance
+        elif self.mode in (EngineMode.PAPER, EngineMode.BACKTEST):
             from .broker import MockBroker
             self.broker = MockBroker({"initial_balance": float(self.config.initial_capital)})
+        elif self.mode == EngineMode.LIVE:
+            self.broker = create_broker("binance", self.config.broker_config or {})
         else:
-            raise NotImplementedError("Live trading not yet implemented")
+            raise NotImplementedError(f"Engine mode {self.mode} not supported")
 
-        await self.broker.connect()
+        if not getattr(self.broker, "connected", False):
+            await self.broker.connect()
 
         # ── Step 6: Risk Manager with REAL client, universe, and portfolio ──
         # Paper mode is flagged explicitly so check_risk uses its paper branch
@@ -262,6 +277,10 @@ class TradingEngine:
         # ── Step 8: Order Manager ──
         self.order_manager = OrderManager(broker=self.broker)
         await self.order_manager.start()
+
+        # ── Step 8b: LIVE startup — reconcile exchange positions into local records ──
+        if self.mode == EngineMode.LIVE:
+            await self._reconcile_exchange_positions()
 
         # ── Step 9: Portfolio Manager ──
         self.portfolio_manager = PortfolioManager(
@@ -673,9 +692,28 @@ class TradingEngine:
                 except asyncio.CancelledError:
                     pass
 
-        # Close all positions if configured
+        # Close all positions if configured.
+        # LIVE: only if close_all_on_stop=True — otherwise positions are left open
+        # on the exchange and we alert loudly so they aren't silently forgotten.
         if self.config.mode != EngineMode.BACKTEST:
-            await self._close_all_positions("engine_stop")
+            if self.mode == EngineMode.LIVE and not self.config.close_all_on_stop:
+                open_pos = [
+                    (p.symbol, p.side.value, str(p.size))
+                    for p in self.position_manager.positions.values()
+                    if p.status == PositionStatus.OPEN
+                ]
+                logger.warning(
+                    f"LIVE stop: close_all_on_stop=False - leaving {len(open_pos)} positions open on exchange: {open_pos}"
+                )
+                try:
+                    self.alert_manager.warning(
+                        "LIVE Positions Left Open",
+                        f"Engine stopped with {len(open_pos)} positions open on exchange (close_all_on_stop=False): {open_pos}",
+                    )
+                except Exception as e:
+                    logger.error(f"LIVE stop alert failed: {e}")
+            else:
+                await self._close_all_positions("engine_stop")
 
         # Cancel all orders
         await self.order_manager.cancel_all_orders()
@@ -1131,11 +1169,121 @@ class TradingEngine:
             logger.warning(f"Position not found for auto-close: {position_id}")
             return
 
+        if self.mode == EngineMode.LIVE:
+            # Schedule the async reduce-only market close; SL/TP callbacks are
+            # synchronous, so we cannot await the execution engine here. The
+            # position stays OPEN locally if the exchange does not fill.
+            try:
+                asyncio.ensure_future(self._close_position_live(position_id, reason))
+            except RuntimeError:
+                logger.error(f"LIVE auto-close for {position_id} could not be scheduled (no running loop) - position remains OPEN on exchange")
+            return
+
         # Simulated taker exit fee (paper mode)
         exit_fees = position.size * price * Decimal("0.0004")
 
         # Close with exit fees (PT13: subtracted in realized_pnl)
         self.position_manager.close_position(position_id, price, reason, exit_fees)
+
+    async def _close_position_live(self, position_id: str, reason: str) -> bool:
+        """Close a position with a real reduce-only market order (LIVE mode).
+
+        Places the opposite-side reduce-only order for the full position size,
+        waits for the fill, then closes the local PositionManager record at the
+        actual fill price with actual fees. On any failure the position stays
+        open locally (and on the exchange) so nothing silently desyncs.
+        """
+        position = self.position_manager.positions.get(position_id)
+        if not position:
+            logger.warning(f"Position not found for LIVE close: {position_id}")
+            return False
+
+        from .position_manager import PositionSide
+        is_long = position.side == PositionSide.LONG
+        side = "sell" if is_long else "buy"
+
+        logger.info(f"LIVE reduce-only close: {position_id} {position.symbol} {side} qty={position.size} reason={reason}")
+        try:
+            result = await self.execution_engine.execute_order(
+                symbol=position.symbol,
+                side=side,
+                quantity=Decimal(position.size),
+                order_type="market",
+                strategy="engine_live_close",
+                position_id=position_id,
+                reduce_only=True,
+            )
+        except Exception as e:
+            logger.error(f"LIVE close order failed for {position_id}: {e}")
+            try:
+                self.alert_manager.error(f"LIVE close failed: {position.symbol}", f"{position_id} close error: {e}")
+            except Exception:
+                pass
+            return False
+
+        if not result.success or result.filled_quantity <= 0:
+            err = getattr(result, "error", None) or "no fill"
+            logger.error(f"LIVE close not filled for {position_id}: {err}")
+            try:
+                self.alert_manager.error(f"LIVE close not filled: {position.symbol}", f"{position_id} reason={reason} error={err}")
+            except Exception:
+                pass
+            return False
+
+        # Confirmed fill — close the local record at the real fill price/fees.
+        self.position_manager.close_position(
+            position_id,
+            Decimal(result.avg_fill_price),
+            reason,
+            Decimal(result.fees),
+        )
+        logger.info(f"LIVE position closed: {position_id} @ {result.avg_fill_price} fees={result.fees}")
+        return True
+
+    async def _reconcile_exchange_positions(self):
+        """LIVE startup: seed local records from real exchange positions.
+
+        Fetches open positions from the broker and mirrors them into
+        PositionManager so SL/TP monitoring, reporting, and closes work from
+        the first bar. Symbols already tracked locally are skipped (the local
+        record wins) since state restore runs before this on restart.
+        Failures are logged and never abort startup.
+        """
+        if self.mode != EngineMode.LIVE or not self.broker:
+            return
+        try:
+            exchange_positions = await self.broker.get_positions()
+        except Exception as e:
+            logger.error(f"Startup position reconciliation failed: {e}")
+            return
+
+        from .position_manager import PositionSide, PositionStatus
+        for ep in exchange_positions:
+            try:
+                size = Decimal(str(getattr(ep, "size", "0")))
+                if size <= 0:
+                    continue
+                side_str = str(getattr(ep, "side", "")).lower()
+                symbol = str(getattr(ep, "symbol", "")).upper()
+                already = any(
+                    p.symbol == symbol and p.side.value == side_str and p.status in (PositionStatus.OPEN, PositionStatus.OPENING)
+                    for p in self.position_manager.positions.values()
+                )
+                if already:
+                    logger.info(f"Reconciliation skip (already tracked): {symbol} {side_str}")
+                    continue
+                self.position_manager.open_position(
+                    symbol=symbol,
+                    side=PositionSide.LONG if side_str == "long" else PositionSide.SHORT,
+                    size=size,
+                    entry_price=Decimal(str(getattr(ep, "entry_price", "0"))),
+                    strategy="reconciled",
+                    position_id=f"recon_{symbol}_{side_str}",
+                    metadata={"reconciled_from_exchange": True},
+                )
+                logger.info(f"Reconciled exchange position: {symbol} {side_str} size={size} @ {getattr(ep, 'entry_price', '?')}")
+            except Exception as e:
+                logger.warning(f"Reconciliation failed for {getattr(ep, 'symbol', '?')}: {e}")
 
     def create_trade_from_position(self, position, exit_price, exit_reason):
         """Create trade record from closed position."""
@@ -1144,6 +1292,19 @@ class TradingEngine:
 
     async def _close_all_positions(self, reason: str):
         """Close all open positions."""
+        if self.mode == EngineMode.LIVE:
+            # Place real reduce-only market orders for each open position; positions
+            # that don't fill stay open locally so nothing silently desyncs.
+            closed_any = False
+            for pos_id, position in list(self.position_manager.positions.items()):
+                try:
+                    ok = await self._close_position_live(pos_id, reason)
+                    closed_any = closed_any or ok
+                except Exception as e:
+                    logger.error(f"LIVE close-all failed for {pos_id}: {e}")
+            if not closed_any:
+                logger.warning("LIVE close-all: no positions were closed on the exchange - check alerts")
+            return
         for pos_id, position in list(self.position_manager.positions.items()):
             price = self.data_manager.get_latest_price(position.symbol)
             if price:

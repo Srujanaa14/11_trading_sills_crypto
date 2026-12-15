@@ -164,12 +164,13 @@ from .broker import (
     MockBroker,
     OrderRequest,
     OrderResponse,
-    Position,
+    Position as BrokerPosition,
     AccountInfo,
     TickerInfo,
     OrderBook,
     FundingRate,
-    create_broker
+    create_broker,
+    BinanceBroker
 )
 
 from .logging_config import (
@@ -382,12 +383,13 @@ __all__ = [
     "MockBroker",
     "OrderRequest",
     "OrderResponse",
-    "Position",
+    "BrokerPosition",  # alias for broker.Position (was overwritten by Position import)
     "AccountInfo",
     "TickerInfo",
     "OrderBook",
     "FundingRate",
     "create_broker",
+    "BinanceBroker",
 
     # Logging
     "TradingLogger",

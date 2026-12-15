@@ -164,7 +164,7 @@ class Bot2:
         self.running = False
         self._initialized = False  # R02: double-init guard
 
-    async def initialize(self, config_path: str = None):
+    async def initialize(self, config_path: str = None, mode_override: str = None):
         """Initialize all components (exactly once)."""
         if self._initialized:
             self.logger.warning("Bot2 already initialized; skipping duplicate initialize()")
@@ -176,6 +176,12 @@ class Bot2:
             env_prefix="ALGOBOT"
         )
         config = self.config_manager.get_all()
+
+        # Apply mode override from CLI if provided
+        if mode_override:
+            engine_cfg = config.get("engine", {})
+            engine_cfg["mode"] = mode_override
+            config["engine"]["mode"] = mode_override
 
         # 2. Logging
         trading_logger = setup_logging(config.get("logging", {}))
@@ -195,11 +201,15 @@ class Bot2:
 
         # 6. Broker
         broker_cfg = config.get("broker", {})
-        if broker_cfg.get("type") == "mock":
+        broker_type = broker_cfg.get("type", "mock")
+        if broker_type == "mock":
             self.broker = MockBroker(broker_cfg)
+        elif broker_type == "binance":
+            from skills.broker import create_broker
+            self.broker = create_broker("binance", broker_cfg)
         else:
-            # TODO: Add live broker implementations
             self.broker = MockBroker(broker_cfg)
+        # Connect the shared broker once here; engine Step 5 reuses broker_instance
         await self.broker.connect()
 
         # Auto-discover top 50 USDT-M perpetuals when symbols == ["*"]
@@ -220,10 +230,14 @@ class Bot2:
         engine_cfg = config.get("engine", {})
         mode_str = engine_cfg.get("mode", "paper")
         mode = EngineMode(mode_str) if isinstance(mode_str, str) else mode_str
+        broker_cfg = config.get("broker", {})
         self.engine = await create_engine(EngineConfig(
             mode=mode,
             symbols=engine_cfg.get("symbols", ["BTCUSDT"]),
             timeframe=engine_cfg.get("timeframe", "1h"),
+            broker_type=broker_cfg.get("type", "mock"),
+            broker_config=broker_cfg,
+            broker_instance=self.broker,
         ))
 
         await self.engine.initialize()
@@ -327,10 +341,10 @@ class Bot2:
 # Entry Points
 # ============================================================
 
-async def run_bot(config_path: str = None):
+async def run_bot(config_path: str = None, mode: str = None):
     """Run the bot in live/paper mode."""
     bot = Bot2()
-    await bot.initialize(config_path)
+    await bot.initialize(config_path, mode_override=mode)
     await bot.start()
 
     try:
@@ -367,7 +381,7 @@ def main():
     # Run command
     run_parser = subparsers.add_parser("run", help="Run the bot")
     run_parser.add_argument("--config", "-c", help="Config directory path")
-    run_parser.add_argument("--mode", choices=["live", "paper", "backtest"], default="paper")
+    run_parser.add_argument("--mode", choices=["live", "paper", "backtest"], default=None)
 
     # Backtest command
     bt_parser = subparsers.add_parser("backtest", help="Run backtest")
@@ -382,7 +396,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "run":
-        asyncio.run(run_bot(args.config))
+        asyncio.run(run_bot(args.config, args.mode))
     elif args.command == "backtest":
         asyncio.run(run_backtest_cmd(args.symbol, args.days, args.config))
     elif args.command == "status":

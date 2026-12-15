@@ -278,28 +278,77 @@ class OrderManager:
             order.submitted_at = datetime.now(timezone.utc)
 
             try:
-                # Submit to broker
-                result = await self.broker.place_order(
-                    symbol=order.symbol,
-                    side=order.side.value,
-                    order_type=order.type.value,
-                    quantity=float(order.quantity),
-                    price=float(order.price) if order.price else None,
-                    stop_price=float(order.stop_price) if order.stop_price else None,
-                    time_in_force=order.time_in_force.value,
-                    reduce_only=order.reduce_only,
-                    post_only=order.post_only,
-                    client_order_id=order.client_order_id
+                # Build OrderRequest for BinanceBroker (takes a single dataclass, not **kwargs)
+                from skills.broker import (
+                    OrderRequest as BrokerOrderRequest,
+                    OrderSide as BrokerOrderSide,
+                    OrderType as BrokerOrderType,
+                    TimeInForce as BrokerTimeInForce,
                 )
 
-                order.exchange_order_id = result.get("order_id")
-                if order.exchange_order_id:
-                    self.exchange_order_map[order.exchange_order_id] = order.client_order_id
+                # Convert order_manager enums to broker enums by string value.
+                # order_manager enums and broker enums are separate classes with the same
+                # string values, so BinanceBroker's == comparisons against broker enums would
+                # otherwise always fail (all orders became SELL/MARKET/GTC).
+                side_enum = BrokerOrderSide(order.side.value) if isinstance(order.side, Enum) else order.side
+                type_enum = BrokerOrderType(order.type.value) if isinstance(order.type, Enum) else order.type
+                tif_enum = BrokerTimeInForce(order.time_in_force.value) if isinstance(order.time_in_force, Enum) else order.time_in_force
 
-                logger.info(f"Order submitted: {order.client_order_id} -> {order.exchange_order_id}")
+                # Build OrderRequest — broker enums so BinanceBroker TYPE_MAP/TIF_MAP keying works.
+                # price/stop_price passed as Decimal directly; broker does Decimal(request.price).
+                request = BrokerOrderRequest(
+                    symbol=order.symbol,
+                    side=side_enum,
+                    order_type=type_enum,
+                    quantity=order.quantity,
+                    price=order.price,
+                    stop_price=order.stop_price,
+                    time_in_force=tif_enum,
+                    reduce_only=order.reduce_only,
+                    post_only=order.post_only,
+                    client_order_id=order.client_order_id,
+                )
 
-                if self.on_order_submit:
-                    self.on_order_submit(order)
+                # Submit to broker (single dataclass argument)
+                result = await self.broker.place_order(request)
+
+                # Link exchange id -> client id so update_order_from_fill /
+                # update_order_status / get_order_by_exchange_id can find the order.
+                if hasattr(result, 'order_id'):
+                    order.exchange_order_id = result.order_id
+                    self.exchange_order_map[result.order_id] = order.client_order_id
+                    # Broker dataclass returns broker.OrderStatus; convert to local OrderStatus by value
+                    broker_status = getattr(result, 'status', None)
+                    if broker_status is not None:
+                        try:
+                            order.status = OrderStatus(str(broker_status.value).lower())
+                        except Exception:
+                            order.status = order.status
+                    order.filled_quantity = Decimal(str(getattr(result, 'filled_quantity', Decimal("0"))))
+                    order.avg_fill_price = Decimal(str(getattr(result, 'avg_fill_price', None))) if getattr(result, 'avg_fill_price', None) else None
+                    order.fees = Decimal(str(getattr(result, 'fees', Decimal("0"))))
+                elif isinstance(result, dict):
+                    order.exchange_order_id = result.get("order_id")
+                    if order.exchange_order_id:
+                        self.exchange_order_map[order.exchange_order_id] = order.client_order_id
+                    order.status = getattr(OrderStatus, result.get("status", "submitted").upper(), OrderStatus.SUBMITTED)
+                    order.filled_quantity = Decimal(str(result.get("filled_quantity", "0")))
+                    order.avg_fill_price = Decimal(str(result.get("avg_fill_price", "0"))) if result.get("avg_fill_price") else None
+                    order.fees = Decimal(str(result.get("fees", "0")))
+
+                # Propagate terminal status to completed_orders and fire callbacks
+                if order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED):
+                    self._move_to_completed(order)
+                    if order.status == OrderStatus.FILLED and self.on_order_fill:
+                        self.on_order_fill(order)
+                    elif order.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED) and self.on_order_reject:
+                        self.on_order_reject(order)
+                else:
+                    # Submitted/Pending — keep in active orders
+                    if self.on_order_submit:
+                        self.on_order_submit(order)
+
+                logger.info(f"Order submitted: {order.client_order_id} -> exchange_id={order.exchange_order_id}, status={order.status}")
 
             except Exception as e:
                 order.status = OrderStatus.REJECTED

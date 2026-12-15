@@ -401,9 +401,16 @@ class BinanceClient:
         stop_price: Optional[float] = None,
         time_in_force: str = "GTC",
         reduce_only: bool = False,
-        close_position: bool = False
+        close_position: bool = False,
+        new_client_order_id: Optional[str] = None,
+        post_only: bool = False,
+        working_type: Optional[str] = None
     ) -> Dict:
-        """Place a new order."""
+        """Place a new order.
+
+        Adds newClientOrderId (idempotency), postOnly and workingType support
+        for live futures trading.
+        """
         params = {
             "symbol": symbol,
             "side": side,
@@ -419,8 +426,27 @@ class BinanceClient:
             params["reduceOnly"] = "true"
         if close_position:
             params["closePosition"] = "true"
+        if new_client_order_id:
+            params["newClientOrderId"] = new_client_order_id
+        if post_only:
+            params["postOnly"] = "true"
+        if working_type:
+            params["workingType"] = working_type
 
         return self._request("POST", "/fapi/v1/order", params, signed=True)
+
+    def get_book_ticker(self, symbol: str) -> Dict:
+        """Best bid/ask price and qty for a symbol."""
+        return self._request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol})
+
+    def get_orderbook(self, symbol: str, limit: int = 100) -> Dict:
+        """Order book depth (bids/asks). limit max 5000."""
+        params = {"symbol": symbol, "limit": limit}
+        return self._request("GET", "/fapi/v1/depth", params)
+
+    def get_exchange_info_filters(self) -> Dict:
+        """Exchange info with symbol filters (lot size, tick size, min notional)."""
+        return self._request("GET", "/fapi/v1/exchangeInfo", {})
 
     def cancel_order(self, symbol: str, order_id: Optional[int] = None, orig_client_order_id: Optional[str] = None) -> Dict:
         """Cancel an active order."""

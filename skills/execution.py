@@ -209,7 +209,10 @@ class ExecutionEngine:
             )
 
         # Select execution algorithm
-        if order_type == "market":
+        if self.mode == ExecutionMode.LIVE and self.broker and order_type != "limit":
+            # LIVE: single market order placement (no TWAP/VWAP/POV slicing delays)
+            result = await self._execute_market(order_id, symbol, side, quantity, market_state, urgency, **kwargs)
+        elif order_type == "market":
             result = await self._execute_market(order_id, symbol, side, quantity, market_state, urgency, **kwargs)
         elif order_type == "limit":
             result = await self._execute_limit(order_id, symbol, side, quantity, price, market_state, **kwargs)
@@ -249,6 +252,27 @@ class ExecutionEngine:
         **kwargs
     ) -> ExecutionResult:
         """Execute market order."""
+        # In LIVE mode place a single market order directly (no slicing / sleep)
+        if self.mode == ExecutionMode.LIVE and self.broker:
+            fill = await self._execute_live_slice(symbol, side, quantity, market_state.mid, reduce_only=kwargs.get("reduce_only", False))
+            return ExecutionResult(
+                success=fill["filled"] > 0,
+                order_id=order_id,
+                filled_quantity=fill["filled"],
+                avg_fill_price=fill["price"],
+                slippage_bps=fill["slippage_bps"],
+                fees=fill["fees"],
+                market_impact_bps=Decimal("0"),
+                execution_time_sec=0,
+                slices=[{
+                    "quantity": str(fill["filled"]),
+                    "price": str(fill["price"]),
+                    "slippage_bps": str(fill["slippage_bps"]),
+                    "fees": str(fill["fees"]),
+                    "timestamp": fill["timestamp"].isoformat()
+                }]
+            )
+
         slices = []
         total_filled = Decimal("0")
         total_cost = Decimal("0")
@@ -332,11 +356,16 @@ class ExecutionEngine:
     ) -> ExecutionResult:
         """Execute limit order."""
         if self.mode == ExecutionMode.LIVE and self.broker:
+            # FIX: Convert string side/order_type to OrderSide/OrderType enums
+            from skills.order_manager import OrderSide, OrderType
+            side_enum = OrderSide(side) if side in ("buy", "sell") else OrderSide.BUY
+            order_type_enum = OrderType("limit")
+
             # Submit limit order to exchange
             order = self.order_manager.create_order(
                 symbol=symbol,
-                side=side,
-                order_type="limit",
+                side=side_enum,
+                order_type=order_type_enum,
                 quantity=quantity,
                 price=limit_price,
                 **kwargs
@@ -659,9 +688,10 @@ class ExecutionEngine:
 
         # High urgency -> more aggressive (POV with higher rate)
         # Low urgency -> more passive (TWAP with smaller slices)
+        # FIX: target_rate undefined; use max_participation_rate from params instead
         if urgency > Decimal("0.7"):
             return await self._execute_pov(order_id, symbol, side, quantity, market_state, urgency,
-                                           participation_rate=min(Decimal("0.2"), target_rate * Decimal("2")), **kwargs)
+                                         participation_rate=min(Decimal("0.2"), self.params.max_participation_rate * Decimal("2")), **kwargs)
         elif urgency > Decimal("0.3"):
             return await self._execute_pov(order_id, symbol, side, quantity, market_state, urgency, **kwargs)
         else:
@@ -694,17 +724,29 @@ class ExecutionEngine:
         side: str,
         quantity: Decimal,
         price: Decimal,
-        leverage: int = 10
+        leverage: int = 10,
+        reduce_only: bool = False
     ) -> Dict:
         """Execute slice on live exchange."""
+        # FIX: Convert string side/order_type to OrderSide/OrderType enums
+        from skills.order_manager import OrderSide, OrderType
+        side_enum = OrderSide(side) if side in ("buy", "sell") else OrderSide.BUY
+        order_type_enum = OrderType("market")  # market is always valid for live slices
+
         order = self.order_manager.create_order(
             symbol=symbol,
-            side=side,
-            order_type="market",
+            side=side_enum,
+            order_type=order_type_enum,
             quantity=quantity,
+            price=price,
+            reduce_only=reduce_only,
             leverage=leverage
         )
         await self.order_manager.submit_order(order)
+
+        # If the order was rejected (e.g. min-notional guard), do not wait for a fill.
+        if order.status.value == "rejected":
+            return {"filled": Decimal("0"), "price": Decimal("0"), "slippage_bps": Decimal("0"), "fees": Decimal("0"), "timestamp": datetime.now(timezone.utc)}
 
         # Wait for fill
         filled_order = await self._wait_for_fill(order.client_order_id, 30)
@@ -882,13 +924,14 @@ class ExecutionEngine:
                 ticker = await self.broker.get_ticker(symbol)
                 orderbook = await self.broker.get_orderbook(symbol, limit=10)
 
-                bid = Decimal(str(ticker.get("bid", "0")))
-                ask = Decimal(str(ticker.get("ask", "0")))
+                # Broker returns dataclasses; use attribute access, not dict .get()
+                bid = ticker.bid if hasattr(ticker, 'bid') else Decimal(str(ticker.get("bid", "0")))
+                ask = ticker.ask if hasattr(ticker, 'ask') else Decimal(str(ticker.get("ask", "0")))
                 mid = (bid + ask) / 2
                 spread = ask - bid
 
-                bid_size = Decimal(str(orderbook.get("bids", [[0, 0]])[0][1])) if orderbook.get("bids") else Decimal("0")
-                ask_size = Decimal(str(orderbook.get("asks", [[0, 0]])[0][1])) if orderbook.get("asks") else Decimal("0")
+                bid_size = ticker.bid_size if hasattr(ticker, 'bid_size') else Decimal(str(orderbook.bids[0][1])) if orderbook.bids else Decimal("0")
+                ask_size = ticker.ask_size if hasattr(ticker, 'ask_size') else Decimal(str(orderbook.asks[0][1])) if orderbook.asks else Decimal("0")
 
                 return MarketState(
                     symbol=symbol,
@@ -898,8 +941,8 @@ class ExecutionEngine:
                     spread=spread,
                     bid_size=bid_size,
                     ask_size=ask_size,
-                    volume_24h=Decimal(str(ticker.get("volume", "0"))),
-                    volatility=Decimal(str(ticker.get("volatility", "0.05"))),
+                    volume_24h=ticker.volume_24h if hasattr(ticker, 'volume_24h') else Decimal("0"),
+                    volatility=Decimal("0.05"),
                     timestamp=datetime.now(timezone.utc)
                 )
             except Exception as e:
