@@ -810,12 +810,73 @@ class ExecutionEngine:
         }
 
     async def _wait_for_fill(self, client_order_id: str, timeout: int) -> Optional[Any]:
-        """Wait for order fill."""
+        """Wait for order fill.
+
+        OrderManager.submit_order moves terminal orders (FILLED / REJECTED /
+        CANCELLED) out of `orders` into `completed_orders`, so we must check
+        both. For non-terminal orders (e.g. a resting partial / live LIMIT)
+        we also poll the broker for the latest status.
+        """
+        from skills.order_manager import OrderStatus as LocalOrderStatus
+
+        def _find_local():
+            om = self.order_manager
+            if om is None:
+                return None
+            order = om.get_order(client_order_id)
+            if order is not None:
+                return order
+            for o in getattr(om, "completed_orders", []):
+                if o.client_order_id == client_order_id:
+                    return o
+            return None
+
         start = datetime.now(timezone.utc)
         while (datetime.now(timezone.utc) - start).total_seconds() < timeout:
-            order = self.order_manager.get_order(client_order_id)
-            if order and order.status.value == "filled":
+            order = _find_local()
+
+            if order is not None and order.status == LocalOrderStatus.FILLED:
                 return order
+
+            if order is not None and order.status in (
+                LocalOrderStatus.REJECTED,
+                LocalOrderStatus.CANCELLED,
+                LocalOrderStatus.EXPIRED,
+            ):
+                return None
+
+            # Non-terminal: poll the broker and sync status if it changed.
+            if order is not None and self.broker is not None:
+                try:
+                    if hasattr(self.broker, "get_order"):
+                        broker_order = await self.broker.get_order(
+                            order.exchange_order_id, symbol=getattr(order, "symbol", None)
+                        )
+                        if broker_order is not None:
+                            bstatus = getattr(broker_order, "status", None)
+                            if bstatus is not None:
+                                try:
+                                    new_status = LocalOrderStatus(str(bstatus.value).lower())
+                                except Exception:
+                                    new_status = None
+                                if new_status is not None and new_status != order.status:
+                                    order.status = new_status
+                                    if new_status == LocalOrderStatus.FILLED:
+                                        order.filled_quantity = Decimal(str(getattr(broker_order, "filled_quantity", order.filled_quantity)))
+                                        afp = getattr(broker_order, "avg_fill_price", None)
+                                        if afp:
+                                            order.avg_fill_price = Decimal(str(afp))
+                                        order.fees = Decimal(str(getattr(broker_order, "fees", order.fees)))
+                                        return order
+                                    if new_status in (
+                                        LocalOrderStatus.REJECTED,
+                                        LocalOrderStatus.CANCELLED,
+                                        LocalOrderStatus.EXPIRED,
+                                    ):
+                                        return None
+                except Exception:
+                    pass  # keep polling locally; never raise out of the wait loop
+
             await asyncio.sleep(0.5)
         return None
 
