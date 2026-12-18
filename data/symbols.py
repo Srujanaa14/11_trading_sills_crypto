@@ -91,8 +91,9 @@ class SymbolUniverse:
 
         # Filter criteria
         quote = self.universe_cfg.get("quote", "USDT")
-        min_volume = self.universe_cfg.get("min_24h_volume_usd", 50_000_000)
-        max_pairs = self.universe_cfg.get("max_pairs", 50)
+        min_volume = self.universe_cfg.get("min_24h_volume_usd", 0)  # 0 = no filter
+        max_pairs = self.universe_cfg.get("max_pairs", 0)  # 0 = no limit
+        include_settling = self.universe_cfg.get("include_settling", False)
 
         # Build candidate list
         candidates = []
@@ -101,7 +102,7 @@ class SymbolUniverse:
                 continue
             if ticker.symbol not in symbol_specs:
                 continue
-            if ticker.quote_volume < min_volume:
+            if min_volume > 0 and ticker.quote_volume < min_volume:
                 continue
 
             spec = symbol_specs[ticker.symbol]
@@ -109,12 +110,15 @@ class SymbolUniverse:
                 continue
             if spec.get("contractType") != "PERPETUAL":
                 continue
+            if not include_settling and spec.get("settlePlanOn", 0) > 0:
+                continue
 
             candidates.append((ticker.quote_volume, ticker.symbol))
 
-        # Sort by volume and take top N
+        # Sort by volume
         candidates.sort(reverse=True)
-        selected = [sym for _, sym in candidates[:max_pairs]]
+        # Take top N, or all if max_pairs == 0
+        selected = [sym for _, sym in candidates] if max_pairs == 0 else [sym for _, sym in candidates[:max_pairs]]
 
         # Build symbol info
         self.symbols = {}

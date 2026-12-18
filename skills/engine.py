@@ -192,11 +192,14 @@ class TradingEngine:
         logger.info("BinanceClient created (production, unauthenticated)")
 
         # ── Step 2: Create SymbolUniverse (shared across all components) ──
+        # Read universe config from engine config (set via main.py / config.yaml)
+        u_cfg = getattr(self.config, "universe", {}) or {}
         universe_config = {
             "universe": {
-                "quote": "USDT",
-                "min_24h_volume_usd": 50_000_000,
-                "max_pairs": 50,
+                "quote": u_cfg.get("quote", "USDT"),
+                "min_24h_volume_usd": u_cfg.get("min_24h_volume_usd", 0),  # 0 = no filter
+                "max_pairs": u_cfg.get("max_pairs", 0),  # 0 = no limit (all pairs)
+                "include_settling": u_cfg.get("include_settling", False),
             }
         }
         self.symbol_universe = SymbolUniverse(self.binance_client, universe_config)
